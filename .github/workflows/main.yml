@@ -32,9 +32,10 @@ jobs:
 
       - name: Run weekly writer
         env:
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_MODEL: glm-4.5-flash
-          ZAI_BASE_URL: https://open.bigmodel.cn/api/paas/v4/
+          LLM_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          LLM_MODEL: glm-4.5-flash
+          LLM_BASE_URL: https://open.bigmodel.cn/api/paas/v4/
+        
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
