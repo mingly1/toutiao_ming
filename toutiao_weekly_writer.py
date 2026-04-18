@@ -378,7 +378,36 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             data = resp.json()
 
             content = data["choices"][0]["message"]["content"]
-            return json.loads(extract_json_text(content))
+            # 去掉 markdown 代码块
+            if content.startswith("```json"):
+                content = content[len("```json"):].strip()
+            elif content.startswith("```"):
+                content = content[len("```"):].strip()
+
+            if content.endswith("```"):
+                content = content[:-3].strip()
+
+            # 只截取最外层 JSON
+            start = content.find("{")
+            end = content.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                json_text = content[start:end + 1]
+            else:
+                raise ValueError(f"模型未返回有效 JSON: {content[:500]}")
+
+            # 第一轮正常解析
+            try:
+                return json.loads(json_text)
+            except json.JSONDecodeError:
+                # 第二轮兜底修复：去掉中文引号、末尾多余逗号、非法换行
+                repaired = json_text
+                repaired = repaired.replace("“", '"').replace("”", '"')
+                repaired = repaired.replace("‘", "'").replace("’", "'")
+                repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+                repaired = repaired.replace("\r", " ")
+                repaired = repaired.replace("\n", "\\n")
+
+                return json.loads(repaired)
 
         except Exception as e:
             last_error = e
@@ -420,78 +449,66 @@ def next_week_dates() -> list[str]:
 
 def build_note_prompt(topic_item: dict, analysis: dict, used_titles: list[str], used_briefs: list[str]) -> str:
     return f"""
-你是今日头条科技评论作者，请围绕给定主题写一篇笔记。
-
-要求：
-1. 字数控制在 700-1200 字，绝不能超过 1200 字
-2. 开头第一段直接给判断
-3. 风格是判断型、分析型、克制表达
-4. 不能写成资讯复述
-5. 标题尽量靠近这些高表现结构：{json.dumps(analysis['title_patterns'], ensure_ascii=False)}
-6. 不要与这些历史标题或本周已生成标题重复：{json.dumps((analysis['top_titles'][:20] + used_titles), ensure_ascii=False)}
-7. 不要围绕同一个判断反复换壳，已生成笔记摘要如下：{json.dumps(used_briefs, ensure_ascii=False)}
-8. 可以围绕主题展开，但必须给出新的角度、新的核心判断
-9. 输出严格 JSON
-
-本次主题：
-{json.dumps(topic_item, ensure_ascii=False)}
-
-高分样本参考：
-{json.dumps(analysis['reference_samples'][:5], ensure_ascii=False)}
-
-人工反馈参考：
-{json.dumps(analysis['feedback_pool'][:8], ensure_ascii=False)}
-
-请输出：
-{{
-  "title": "",
-  "content": "",
-  "theme_main": "{topic_item['theme_main']}",
-  "theme_sub": "{topic_item['theme_sub']}",
-  "core_angle": "用一句话概括这篇的核心判断"
-}}
-""".strip()
+            你是今日头条科技评论作者，请围绕给定主题写一篇笔记。
+            
+            要求：
+            1. 字数控制在 700-1200 字，绝不能超过 1200 字
+            2. 开头第一段直接给判断
+            3. 风格是判断型、分析型、克制表达
+            4. 不能写成资讯复述
+            5. 标题尽量靠近这些高表现结构：{json.dumps(
+                analysis.get("title_patterns", analysis.get("top_title_patterns", analysis.get("top_patterns", {}))),
+                ensure_ascii=False
+            )}
+            6. 不要与这些历史标题或本周已生成标题重复：{json.dumps((analysis['top_titles'][:20] + used_titles), ensure_ascii=False)}
+            7. 不要围绕同一个判断反复换壳，已生成笔记摘要如下：{json.dumps(used_briefs, ensure_ascii=False)}
+            8. 可以围绕主题展开，但必须给出新的角度、新的核心判断
+            9. 请只输出严格合法的 JSON，不要加 markdown 代码块
+            
+            本次主题：
+            {json.dumps(topic_item, ensure_ascii=False)}
+            
+            高分样本参考：
+            {json.dumps(analysis['reference_samples'][:5], ensure_ascii=False)}
+            
+            人工反馈参考：
+            {json.dumps(analysis['feedback_pool'][:8], ensure_ascii=False)}
+            
+            请输出：
+            {{
+              "title": "",
+              "content": "",
+              "theme_main": "{topic_item['theme_main']}",
+              "theme_sub": "{topic_item['theme_sub']}",
+              "core_angle": "用一句话概括这篇的核心判断"
+            }}
+            """.strip()
 
 
 def generate_weekly_notes(analysis: dict) -> list:
     topic_plan = make_weekly_topic_plan(analysis)
     notes = []
+    used_titles = []
+    used_briefs = []
 
     for item in topic_plan:
         system_prompt = "你是今日头条科技评论作者，擅长判断型、分析型短文写作。"
 
-        user_prompt = f"""
-请围绕下面这个主题写一篇今日头条笔记。
-
-要求：
-1. 标题有判断感，但不要重复历史标题
-2. 正文控制在 800-1100 字之间，绝不能超过 1200 字
-3. 开头第一段直接给判断
-4. 不要复述新闻，要写成分析评论
-5. 结尾要有一句明确判断
-6. 输出 JSON：
-{{
-  "title": "",
-  "content": "",
-  "theme_main": "{item['theme_main']}",
-  "theme_sub": "{item['theme_sub']}"
-}}
-
-主题信息：
-{json.dumps(item, ensure_ascii=False)}
-
-高表现标题模式参考：
-{json.dumps(analysis['top_title_patterns'] if 'top_title_patterns' in analysis else analysis.get('top_patterns', {}), ensure_ascii=False)}
-
-近期高表现标题参考（最多3条）：
-{json.dumps(analysis.get('top_titles', [])[:3], ensure_ascii=False)}
-"""
+        user_prompt = build_note_prompt(
+            topic_item=item,
+            analysis=analysis,
+            used_titles=used_titles,
+            used_briefs=used_briefs,
+        )
 
         note = llm_json(system_prompt, user_prompt)
         notes.append(note)
 
-    return notes
+        used_titles.append(note.get("title", ""))
+        if "core_angle" in note:
+            used_briefs.append(note["core_angle"])
 
+    return notes
 
 # =========================
 # 去重与校验
