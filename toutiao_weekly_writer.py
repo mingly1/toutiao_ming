@@ -402,7 +402,14 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             # ---- 多级修复尝试 ----
             # 尝试 1：直接解析
             try:
-                return json.loads(json_text)
+                result = json.loads(json_text)
+                if isinstance(result, list):
+                    if not result:
+                        raise ValueError("模型返回空 list")
+                    result = result[0]
+                if not isinstance(result, dict):
+                    raise ValueError(f"模型返回非 dict 类型: {type(result)}")
+                return result
             except json.JSONDecodeError:
                 pass
 
@@ -425,7 +432,14 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             repaired = re.sub(r'":\s*"([^"\\]*(?:\\.[^"\\]*)*)"', escape_newlines_in_strings, repaired, flags=re.S)
 
             try:
-                return json.loads(repaired)
+                result = json.loads(json_text)
+                if isinstance(result, list):
+                    if not result:
+                        raise ValueError("模型返回空 list")
+                    result = result[0]
+                if not isinstance(result, dict):
+                    raise ValueError(f"模型返回非 dict 类型: {type(result)}")
+                return result
             except json.JSONDecodeError:
                 pass
 
@@ -540,12 +554,22 @@ def generate_weekly_notes(analysis: dict) -> list:
             used_briefs=used_briefs,
         )
 
-        note = llm_json(system_prompt, user_prompt)
-        notes.append(note)
-
-        used_titles.append(note.get("title", ""))
-        if "core_angle" in note:
-            used_briefs.append(note["core_angle"])
+    note = llm_json(system_prompt, user_prompt)
+    
+    # 兼容模型偶尔返回 list
+    if isinstance(note, list):
+        if len(note) == 0:
+            raise ValueError("模型返回了空 list")
+        note = note[0]
+    
+    if not isinstance(note, dict):
+        raise ValueError(f"模型返回类型异常: {type(note)}, 内容: {note}")
+    
+    notes.append(note)
+    
+    used_titles.append(note.get("title", ""))
+    if note.get("core_angle"):
+        used_briefs.append(note["core_angle"])
 
     return notes
 
@@ -573,7 +597,7 @@ def validate_notes(new_notes: list[dict], history_df: pd.DataFrame) -> list[dict
 
     valid_notes = []
     week_titles = []
-    week_angles = []
+    week_angles.append((angle, note.get("theme_main", "")))
 
     for note in new_notes:
         title = str(note.get("title", "")).strip()
@@ -607,8 +631,8 @@ def validate_notes(new_notes: list[dict], history_df: pd.DataFrame) -> list[dict
                     break
 
         if reason == "通过":
-            for wa in week_angles:
-                if jaccard_sim(angle, wa) >= 0.65 and note.get("theme_main") == valid_notes[-1].get("theme_main") if valid_notes else False:
+            for wa, wtheme in week_angles:
+                if note.get("theme_main") == wtheme and jaccard_sim(angle, wa) >= 0.65:
                     reason = "主题过度重复"
                     duplicate_with = wa
                     break
