@@ -361,7 +361,7 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.7,
-        "max_tokens": 1800
+        "max_tokens": 1800,
     }
 
     last_error = None
@@ -372,42 +372,78 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
                 url,
                 headers=headers,
                 json=payload,
-                timeout=(30, 240),   # 连接超时 30s，读取超时 240s
+                timeout=(30, 240),  # (连接超时, 读取超时)
             )
             resp.raise_for_status()
             data = resp.json()
-
             content = data["choices"][0]["message"]["content"]
-            # 去掉 markdown 代码块
-            if content.startswith("```json"):
-                content = content[len("```json"):].strip()
-            elif content.startswith("```"):
-                content = content[len("```"):].strip()
+            if not content:
+                raise ValueError("模型返回空内容")
 
+            # ---- 清理 Markdown 代码块 ----
+            content = content.strip()
+            # 移除开头的 ```json 或 ```
+            if content.startswith("```json"):
+                content = content[7:].strip()
+            elif content.startswith("```"):
+                content = content[3:].strip()
+            # 移除结尾的 ```
             if content.endswith("```"):
                 content = content[:-3].strip()
 
-            # 只截取最外层 JSON
+            # ---- 提取 JSON 对象 ----
             start = content.find("{")
             end = content.rfind("}")
-            if start != -1 and end != -1 and end > start:
-                json_text = content[start:end + 1]
-            else:
-                raise ValueError(f"模型未返回有效 JSON: {content[:500]}")
+            if start == -1 or end == -1 or end <= start:
+                raise ValueError(f"未找到有效 JSON 对象，返回内容前500字符: {content[:500]}")
 
-            # 第一轮正常解析
+            json_text = content[start:end+1]
+
+            # ---- 多级修复尝试 ----
+            # 尝试 1：直接解析
             try:
                 return json.loads(json_text)
             except json.JSONDecodeError:
-                # 第二轮兜底修复：去掉中文引号、末尾多余逗号、非法换行
-                repaired = json_text
-                repaired = repaired.replace("“", '"').replace("”", '"')
-                repaired = repaired.replace("‘", "'").replace("’", "'")
-                repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
-                repaired = repaired.replace("\r", " ")
-                repaired = repaired.replace("\n", "\\n")
+                pass
 
+            # 尝试 2：基础字符替换
+            repaired = json_text
+            repaired = repaired.replace("“", '"').replace("”", '"')
+            repaired = repaired.replace("‘", "'").replace("’", "'")
+            repaired = repaired.replace("\r", " ")
+            # 移除对象/数组末尾多余逗号
+            repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+            # 修复无引号键名： { key: "value" } → { "key": "value" }
+            repaired = re.sub(r'([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:', r'\1"\2":', repaired)
+            # 修复单引号键名： {'key': "value"} → {"key": "value"}
+            repaired = re.sub(r"'([^']*)'\s*:", r'"\1":', repaired)
+            # 转义字符串内的裸换行符（避免破坏 JSON）
+            def escape_newlines_in_strings(match):
+                inner = match.group(1)
+                inner = inner.replace("\n", "\\n")
+                return f'": "{inner}"'
+            repaired = re.sub(r'":\s*"([^"\\]*(?:\\.[^"\\]*)*)"', escape_newlines_in_strings, repaired, flags=re.S)
+
+            try:
                 return json.loads(repaired)
+            except json.JSONDecodeError:
+                pass
+
+            # 尝试 3：使用 json_repair 库（如已安装）
+            try:
+                from json_repair import repair_json
+                repaired_by_lib = repair_json(json_text)
+                return json.loads(repaired_by_lib)
+            except ImportError:
+                print("[llm_json] 未安装 json_repair 库，跳过此修复步骤")
+            except Exception:
+                pass
+
+            # 若所有修复均失败，打印调试信息并抛出异常
+            print("[llm_json] 原始返回前500字符：", content[:500])
+            print("[llm_json] 截取 JSON 前500字符：", json_text[:500])
+            print("[llm_json] 修复后前500字符：", repaired[:500])
+            raise ValueError("所有 JSON 修复手段均失败")
 
         except Exception as e:
             last_error = e
@@ -415,8 +451,8 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             print(f"[llm_json] 第 {attempt + 1} 次请求失败：{e}，{wait_s}s 后重试")
             time.sleep(wait_s)
 
+    # 所有重试均失败
     raise last_error
-
 
 # =========================
 # 生成周计划与 7 篇笔记
@@ -463,7 +499,10 @@ def build_note_prompt(topic_item: dict, analysis: dict, used_titles: list[str], 
             6. 不要与这些历史标题或本周已生成标题重复：{json.dumps((analysis['top_titles'][:20] + used_titles), ensure_ascii=False)}
             7. 不要围绕同一个判断反复换壳，已生成笔记摘要如下：{json.dumps(used_briefs, ensure_ascii=False)}
             8. 可以围绕主题展开，但必须给出新的角度、新的核心判断
-            9. 请只输出严格合法的 JSON，不要加 markdown 代码块
+            9. 请只输出严格合法的 JSON，不要加 markdown 代码块，不要加任何解释说明
+            10. JSON 中所有 key 必须使用英文双引号
+            11. content 字段如果包含换行，请正常输出文本内容，不要额外加注释
+            12. 除了 JSON 本体，不要输出任何别的字符
             
             本次主题：
             {json.dumps(topic_item, ensure_ascii=False)}
