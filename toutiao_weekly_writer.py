@@ -2,61 +2,45 @@ import os
 import re
 import json
 import time
-import hashlib
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple
-
-import pandas as pd
+import math
 import requests
-from dotenv import load_dotenv
-from openai import OpenAI
-
-load_dotenv()
+import pandas as pd
+from datetime import datetime, timedelta
 
 # =========================
 # 环境变量
 # =========================
-ZAI_API_KEY = os.getenv("ZAI_API_KEY", os.getenv("OPENAI_API_KEY", ""))
-ZAI_MODEL = os.getenv("ZAI_MODEL", os.getenv("OPENAI_MODEL", "glm-4.5-flash"))
-ZAI_BASE_URL = os.getenv("ZAI_BASE_URL", "https://open.bigmodel.cn/api/paas/v4/")
-FEISHU_WEBHOOK = os.getenv("FEISHU_WEBHOOK", "")
+LLM_API_KEY = os.getenv("LLM_API_KEY") or os.getenv("ZAI_API_KEY", "")
+LLM_BASE_URL = (os.getenv("LLM_BASE_URL") or os.getenv("ZAI_BASE_URL") or "https://open.bigmodel.cn/api/paas/v4/").rstrip("/")
+LLM_MODEL = os.getenv("LLM_MODEL") or os.getenv("ZAI_MODEL") or "glm-4.5-flash"
 
+FEISHU_WEBHOOK = os.getenv("FEISHU_WEBHOOK", "")
 FEISHU_APP_ID = os.getenv("FEISHU_APP_ID", "")
 FEISHU_APP_SECRET = os.getenv("FEISHU_APP_SECRET", "")
 FEISHU_BITABLE_APP_TOKEN = os.getenv("FEISHU_BITABLE_APP_TOKEN", "")
 FEISHU_BITABLE_TABLE_ID = os.getenv("FEISHU_BITABLE_TABLE_ID", "")
 
 # =========================
-# 可配参数
+# 真实列名映射
 # =========================
-WEEKLY_COUNT = 7
-MAX_NOTE_LEN = 1200
-MIN_NOTE_LEN = 550
-SIMILARITY_THRESHOLD = 0.78
-RECENT_DAYS_PENALTY = 3
-DEFAULT_TIMEZONE_LABEL = "Asia/Singapore"
-
-# 表字段名：尽量与你的多维表格保持一致
 FIELDS = {
-    # 你当前真实存在的列名
     "title": "title",
     "publish_time": "publish_time",
     "impressions": "impressions",
     "reads": "reads",
     "ctr": "ctr",
-    "avg_read_time_sec": "avg_read_time",   # 真实列名是 avg_read_time
+    "avg_read_time": "avg_read_time",
     "likes": "likes",
     "comments": "comments",
-    "shares": "分享量",
     "forwards": "转发量",
+    "shares": "分享量",
     "collects": "收藏量",
     "content": "正文",
-    "fan_impressions": "粉丝展现量",
-    "fan_reads": "粉丝阅读量",
-    "avg_read_completion": "平均阅读完成率",
+    "fans_impressions": "粉丝展现量",
+    "fans_reads": "粉丝阅读量",
+    "completion_rate": "平均阅读完成率",
     "is_published": "是否已发布",
-
-    # 下面这些是建议你在原表里新增的列；没建也不会报错
+    # 新增字段
     "is_expandable": "是否扩写",
     "theme_main": "theme_main",
     "theme_sub": "theme_sub",
@@ -73,127 +57,87 @@ FIELDS = {
     "duplicate_with": "duplicate_with",
 }
 
-client = OpenAI(api_key=ZAI_API_KEY, base_url=ZAI_BASE_URL) if ZAI_API_KEY else None
 
-
-# =========================
-# 通用工具
-# =========================
 def log(msg: str):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
 
-def normalize_text(text: str) -> str:
-    if text is None:
-        return ""
-    text = str(text).strip()
-    text = re.sub(r"\s+", "", text)
-    return text.lower()
-
-
-def safe_float(v, default=0.0) -> float:
-    if v is None:
-        return default
-    s = str(v).strip().replace(",", "")
-    if s in {"", "#N/A", "nan", "None", "--"}:
-        return default
-    try:
-        return float(s)
-    except Exception:
-        return default
-
-
-def safe_int(v, default=0) -> int:
-    return int(round(safe_float(v, default)))
-
-
-def safe_bool(v) -> bool:
-    if v is None:
-        return False
-    s = str(v).strip().lower()
-    return s in {"是", "yes", "true", "1", "y"}
-
-
-def jaccard_similarity(a: str, b: str) -> float:
-    a_set = set(normalize_text(a))
-    b_set = set(normalize_text(b))
-    if not a_set or not b_set:
-        return 0.0
-    return len(a_set & b_set) / len(a_set | b_set)
-
-
-def batch_week_label(target_date: Optional[datetime] = None) -> str:
-    target_date = target_date or datetime.now()
-    y, w, _ = target_date.isocalendar()
-    return f"{y}-W{w:02d}"
-
-
-def next_week_dates(start_date: Optional[datetime] = None, count: int = 7) -> List[str]:
-    # 以“下周一到下周日”为计划发布日期
-    start_date = start_date or datetime.now()
-    weekday = start_date.weekday()  # Monday=0
-    days_until_next_monday = 7 - weekday
-    next_monday = start_date + timedelta(days=days_until_next_monday)
-    return [(next_monday + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(count)]
-
-
 # =========================
-# 飞书多维表格客户端
+# 飞书多维表格 API
 # =========================
+_tenant_token = None
+_tenant_expire_at = 0
+
+
 def get_tenant_access_token() -> str:
-    if not FEISHU_APP_ID or not FEISHU_APP_SECRET:
-        raise ValueError("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET")
+    global _tenant_token, _tenant_expire_at
+    now = time.time()
+    if _tenant_token and now < _tenant_expire_at - 60:
+        return _tenant_token
+
     url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
     payload = {"app_id": FEISHU_APP_ID, "app_secret": FEISHU_APP_SECRET}
-    resp = requests.post(url, json=payload, timeout=20)
+    resp = requests.post(url, json=payload, timeout=30)
     resp.raise_for_status()
     data = resp.json()
     if data.get("code") != 0:
         raise RuntimeError(f"获取 tenant_access_token 失败: {data}")
-    return data["tenant_access_token"]
+
+    _tenant_token = data["tenant_access_token"]
+    _tenant_expire_at = now + int(data.get("expire", 7200))
+    return _tenant_token
 
 
-def feishu_headers() -> Dict[str, str]:
-    token = get_tenant_access_token()
+def feishu_headers() -> dict:
     return {
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {get_tenant_access_token()}",
         "Content-Type": "application/json; charset=utf-8",
     }
 
 
-def search_records(field_names: Optional[List[str]] = None) -> List[dict]:
-    if not FEISHU_BITABLE_APP_TOKEN or not FEISHU_BITABLE_TABLE_ID:
-        raise ValueError("缺少 FEISHU_BITABLE_APP_TOKEN / FEISHU_BITABLE_TABLE_ID")
-
+def search_records(page_size: int = 500, page_token: str | None = None, field_names=None) -> dict:
     url = (
         f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
         f"{FEISHU_BITABLE_APP_TOKEN}/tables/{FEISHU_BITABLE_TABLE_ID}/records/search"
     )
+    payload = {"page_size": page_size}
+    if page_token:
+        payload["page_token"] = page_token
+    if field_names:
+        payload["field_names"] = field_names
 
+    resp = requests.post(url, headers=feishu_headers(), json=payload, timeout=60)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"查询记录失败: {data}")
+    return data
+
+
+def load_bitable_records() -> pd.DataFrame:
     items = []
     page_token = None
     while True:
-        payload = {"page_size": 500}
-        if page_token:
-            payload["page_token"] = page_token
-        if field_names:
-            payload["field_names"] = field_names
-
-        resp = requests.post(url, headers=feishu_headers(), json=payload, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get("code") != 0:
-            raise RuntimeError(f"查询记录失败: {data}")
-
-        block = data.get("data", {})
-        items.extend(block.get("items", []))
-        if not block.get("has_more"):
+        data = search_records(page_size=500, page_token=page_token, field_names=None)
+        page_items = data.get("data", {}).get("items", [])
+        items.extend(page_items)
+        if not data.get("data", {}).get("has_more"):
             break
-        page_token = block.get("page_token")
-    return items
+        page_token = data.get("data", {}).get("page_token")
+
+    rows = []
+    for item in items:
+        fields = item.get("fields", {})
+        row = {"_record_id": item.get("record_id")}
+        row.update(fields)
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    log(f"已读取历史记录 {len(df)} 条")
+    return df
 
 
-def batch_create_records(records: List[dict]) -> None:
+def batch_create_records(records: list[dict]):
     if not records:
         return
     url = (
@@ -201,482 +145,480 @@ def batch_create_records(records: List[dict]) -> None:
         f"{FEISHU_BITABLE_APP_TOKEN}/tables/{FEISHU_BITABLE_TABLE_ID}/records/batch_create"
     )
     for i in range(0, len(records), 1000):
-        batch = records[i:i + 1000]
-        payload = {"records": [{"fields": x} for x in batch]}
-        resp = requests.post(url, headers=feishu_headers(), json=payload, timeout=30)
+        chunk = records[i:i + 1000]
+        payload = {"records": [{"fields": r} for r in chunk]}
+        resp = requests.post(url, headers=feishu_headers(), json=payload, timeout=60)
         resp.raise_for_status()
         data = resp.json()
         if data.get("code") != 0:
-            raise RuntimeError(f"批量新增失败: {data}")
-
-
-def push_to_feishu(text: str):
-    if not FEISHU_WEBHOOK:
-        log("未配置 FEISHU_WEBHOOK，跳过飞书消息推送")
-        return
-    payload = {"msg_type": "text", "content": {"text": text}}
-    resp = requests.post(FEISHU_WEBHOOK, json=payload, timeout=20)
-    resp.raise_for_status()
+            raise RuntimeError(f"批量新增记录失败: {data}")
 
 
 # =========================
-# 数据清洗与分析
+# 数据清洗
 # =========================
-def load_bitable_records() -> pd.DataFrame:
-    items = search_records(field_names=None)
-    rows = []
-    for item in items:
-        fields = item.get("fields", {})
-        row = {"record_id": item.get("record_id")}
-        for k, v in FIELDS.items():
-            row[k] = fields.get(v, "")
-        rows.append(row)
-    df = pd.DataFrame(rows)
-    return df
+
+def ensure_col(df: pd.DataFrame, col: str, default=None):
+    if col not in df.columns:
+        df[col] = default
 
 
-def clean_records(df: pd.DataFrame) -> pd.DataFrame:
-    if df.empty:
-        return df
+def to_number(x, default=0.0):
+    if pd.isna(x):
+        return default
+    s = str(x).strip().replace(",", "")
+    if s in ["", "--", "#N/A", "nan", "None", "null"]:
+        return default
+    try:
+        return float(s)
+    except Exception:
+        return default
 
-    numeric_cols = [
-        "impressions", "reads", "ctr", "avg_read_time_sec",
-        "likes", "comments", "shares", "forwards", "collects",
-        "fan_impressions", "fan_reads", "avg_read_completion",
-        "revenue", "manual_score"
+
+def to_bool_yes(x) -> bool:
+    if pd.isna(x):
+        return False
+    return str(x).strip() in ["是", "yes", "YES", "true", "True", "1"]
+
+
+def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    for k, col in FIELDS.items():
+        ensure_col(df, col, "" if k not in ["impressions", "reads", "ctr", "avg_read_time", "likes", "comments", "forwards", "shares", "collects", "fans_impressions", "fans_reads", "completion_rate", "manual_score"] else 0)
+
+    numeric_keys = [
+        "impressions", "reads", "ctr", "avg_read_time", "likes", "comments",
+        "forwards", "shares", "collects", "fans_impressions", "fans_reads",
+        "completion_rate", "manual_score"
     ]
-    for c in numeric_cols:
-        if c not in df.columns:
-            df[c] = 0
-        df[c] = df[c].apply(safe_float)
+    for key in numeric_keys:
+        df[FIELDS[key]] = df[FIELDS[key]].apply(to_number)
 
-    if "is_expandable" not in df.columns:
-        df["is_expandable"] = False
-    df["is_expandable"] = df["is_expandable"].apply(safe_bool)
+    for key in ["title", "content", "theme_main", "theme_sub", "review_status", "review_feedback",
+                "good_points", "bad_points", "revision_advice", "batch_week", "planned_publish_date",
+                "validation_status", "duplicate_with"]:
+        df[FIELDS[key]] = df[FIELDS[key]].fillna("").astype(str).str.strip()
 
-    if "is_published" not in df.columns:
-        df["is_published"] = False
-    df["is_published"] = df["is_published"].apply(safe_bool)
+    df[FIELDS["is_expandable"]] = df[FIELDS["is_expandable"]].apply(to_bool_yes)
+    df[FIELDS["is_generated"]] = df[FIELDS["is_generated"]].apply(to_bool_yes)
+    df[FIELDS["is_published"]] = df[FIELDS["is_published"]].apply(to_bool_yes)
 
-    for c in [
-        "title", "content", "theme_main", "theme_sub", "review_status",
-        "review_feedback", "good_points", "bad_points", "revision_advice",
-        "is_generated", "batch_week", "planned_publish_date", "validation_status",
-        "duplicate_with", "avg_read_completion"
-    ]:
-        if c not in df.columns:
-            df[c] = ""
-        df[c] = df[c].fillna("").astype(str)
-
-    if "publish_time" in df.columns:
-        df["publish_time"] = pd.to_datetime(df["publish_time"], errors="coerce")
-    else:
-        df["publish_time"] = pd.NaT
-
-    df["publish_hour"] = df["publish_time"].dt.hour
-    df["title_norm"] = df["title"].apply(normalize_text)
-    df["content_len"] = df["content"].fillna("").astype(str).str.len()
-
-    df["score"] = (
-        df["reads"] * 0.35
-        + df["ctr"] * 1000 * 0.25
-        + df["likes"] * 0.08
-        + df["comments"] * 0.12
-        + df["avg_read_time_sec"] * 0.06
-        + df["manual_score"] * 0.10
-        + df["is_expandable"].astype(int) * 10
-        + (df["content_len"] > 300).astype(int) * 5
-    )
-
-    # 最近几天表现未沉淀，适度降权
-    now = pd.Timestamp.now()
-    age_days = (now - df["publish_time"]).dt.total_seconds() / 86400
-    fresh_weight = age_days.apply(lambda x: 0.35 if pd.notna(x) and x < RECENT_DAYS_PENALTY else 1.0)
-    df["score"] = df["score"] * fresh_weight
-
+    df[FIELDS["publish_time"]] = pd.to_datetime(df[FIELDS["publish_time"]], errors="coerce")
+    df["_publish_hour"] = df[FIELDS["publish_time"]].dt.hour
     return df
 
 
-def extract_title_patterns(df: pd.DataFrame) -> Dict[str, int]:
-    patterns = {
-        "为什么-却": 0,
-        "不是-而是": 0,
-        "反转判断": 0,
-        "真正判断": 0,
-        "可能不是": 0,
-        "变化已来": 0,
-        "根本不是": 0,
-    }
-    top_titles = df.sort_values("score", ascending=False)["title"].head(25).tolist()
-    for title in top_titles:
-        if "为什么" in title and "却" in title:
-            patterns["为什么-却"] += 1
-        if "不是" in title and "而是" in title:
-            patterns["不是-而是"] += 1
-        elif "不是" in title:
-            patterns["反转判断"] += 1
-        if "真正" in title:
-            patterns["真正判断"] += 1
-        if "可能不是" in title:
-            patterns["可能不是"] += 1
-        if "已经来了" in title:
-            patterns["变化已来"] += 1
-        if "根本不是" in title:
-            patterns["根本不是"] += 1
+# =========================
+# 评分与主题分析
+# =========================
+
+def apply_recency_penalty(df: pd.DataFrame, days: int = 3) -> pd.DataFrame:
+    now = pd.Timestamp.now(tz=None)
+    age_days = (now - df[FIELDS["publish_time"]]).dt.total_seconds() / 86400
+    age_days = age_days.fillna(999)
+    df["_fresh_weight"] = age_days.apply(lambda x: 0.35 if x < days else 1.0)
+    return df
+
+
+def build_score(df: pd.DataFrame) -> pd.DataFrame:
+    df = apply_recency_penalty(df)
+    df["_score"] = (
+        df[FIELDS["reads"]] * 0.32
+        + df[FIELDS["ctr"]] * 1000 * 0.22
+        + df[FIELDS["likes"]] * 0.08
+        + df[FIELDS["comments"]] * 0.12
+        + df[FIELDS["collects"]] * 0.10
+        + df[FIELDS["forwards"]] * 0.04
+        + df[FIELDS["shares"]] * 0.03
+        + df[FIELDS["avg_read_time"]] * 0.05
+        + df[FIELDS["completion_rate"]] * 100 * 0.02
+        + df[FIELDS["manual_score"]] * 0.02
+    ) * df["_fresh_weight"]
+    return df
+
+
+def detect_title_patterns(title: str) -> list[str]:
+    title = str(title or "")
+    patterns = []
+    if "为什么" in title and "却" in title:
+        patterns.append("为什么-却")
+    if "不是" in title and "而是" in title:
+        patterns.append("不是-而是")
+    elif "不是" in title:
+        patterns.append("反转判断")
+    if "真正" in title:
+        patterns.append("真正判断")
+    if "可能不是" in title:
+        patterns.append("可能不是")
+    if "根本不是" in title:
+        patterns.append("根本不是")
+    if "突然" in title:
+        patterns.append("突然变化")
+    if "已经来了" in title:
+        patterns.append("变化已来")
     return patterns
 
 
-def infer_theme_from_title(title: str) -> Tuple[str, str]:
-    title = str(title)
-    theme_rules = {
-        "AI芯片/算力/数据中心": {
-            "趋势判断": ["数据中心", "机房", "底盘"],
-            "产业链变化": ["芯片", "算力", "训练", "推理", "服务器"],
-            "主权/基础设施": ["主权", "基础设施", "部署"]
-        },
-        "Agent/自动化/企业入口": {
-            "企业入口": ["Agent", "智能体", "Manus", "入口"],
-            "流程自动化": ["自动化", "任务", "调用系统", "工作流"],
-            "平台竞争": ["平台", "分发", "控制权"]
-        },
-        "岗位/就业/组织变化": {
-            "岗位影响": ["岗位", "白领", "就业", "工资"],
-            "门槛变化": ["门槛", "能力", "组织"],
-            "协作重构": ["协同", "团队", "执行"]
-        },
-        "美国AI情报体系": {
-            "军政系统": ["五角大楼", "国防", "政府", "政系统"],
-            "情报能力": ["情报", "OSINT", "开放源"],
-            "国家能力": ["美国", "Anthropic", "OpenAI", "国家机器"]
-        },
-        "开源/商业化/平台竞争": {
-            "平台控制权": ["开源", "商业化", "平台"],
-            "企业策略": ["大厂", "企业", "产品"],
-            "价值捕获": ["利润", "控制权", "生态"]
-        },
+def infer_theme(title: str, content: str = "") -> str:
+    text = f"{title} {content}"
+    rules = {
+        "AI芯片/算力/数据中心": ["芯片", "算力", "数据中心", "机房", "底盘", "华为AI芯片"],
+        "Agent/自动化/企业入口": ["Agent", "智能体", "Manus", "企业入口", "自动化"],
+        "岗位/就业/组织变化": ["岗位", "白领", "就业", "工资", "门槛", "组织"],
+        "美国AI情报体系": ["情报", "五角大楼", "美国", "Anthropic", "OpenAI", "国防"],
+        "开源/商业化/平台竞争": ["开源", "商业化", "平台", "产品", "大厂", "入口"],
     }
-    for main, subs in theme_rules.items():
-        for sub, kws in subs.items():
-            if any(k in title for k in kws):
-                return main, sub
-    return "其他", "待归类"
+    for theme, kws in rules.items():
+        if any(k in text for k in kws):
+            return theme
+    return "其他"
 
 
 def analyze_topic_system(df: pd.DataFrame) -> dict:
-    if df.empty:
-        return {"theme_stats": [], "title_patterns": {}, "top_titles": [], "reference_samples": [], "feedback_pool": []}
+    if (df[FIELDS["theme_main"]].astype(str).str.strip() == "").all():
+        df[FIELDS["theme_main"]] = df.apply(lambda r: infer_theme(r[FIELDS["title"]], r[FIELDS["content"]]), axis=1)
 
-    # 自动补主题
-    theme_main_list, theme_sub_list = [], []
-    for _, row in df.iterrows():
-        main = row.get("theme_main", "")
-        sub = row.get("theme_sub", "")
-        if not main or main == "nan":
-            main, sub2 = infer_theme_from_title(row.get("title", ""))
-            if not sub:
-                sub = sub2
-        theme_main_list.append(main)
-        theme_sub_list.append(sub)
-    df["theme_main_filled"] = theme_main_list
-    df["theme_sub_filled"] = theme_sub_list
+    top_df = df.sort_values("_score", ascending=False).head(20).copy()
+
+    pattern_counter = {}
+    for title in top_df[FIELDS["title"]].tolist():
+        for p in detect_title_patterns(title):
+            pattern_counter[p] = pattern_counter.get(p, 0) + 1
 
     theme_stats = []
-    for theme, subdf in df.groupby("theme_main_filled"):
+    for theme, sub in df.groupby(FIELDS["theme_main"]):
         theme_stats.append({
             "theme": theme,
-            "count": int(len(subdf)),
-            "avg_score": round(float(subdf["score"].mean()), 2),
-            "avg_reads": round(float(subdf["reads"].mean()), 2),
-            "avg_ctr": round(float(subdf["ctr"].mean()), 4),
-            "recent_count_14d": int((subdf["publish_time"] >= pd.Timestamp.now() - pd.Timedelta(days=14)).sum())
+            "count": int(len(sub)),
+            "avg_reads": round(float(sub[FIELDS["reads"]].mean()), 2),
+            "avg_ctr": round(float(sub[FIELDS["ctr"]].mean()), 4),
+            "avg_score": round(float(sub["_score"].mean()), 2),
         })
-
     theme_stats = sorted(theme_stats, key=lambda x: x["avg_score"], reverse=True)
-    title_patterns = extract_title_patterns(df)
 
-    reference_samples_df = df[(df["content_len"] > 250)].sort_values("score", ascending=False).head(12)
-    reference_samples = reference_samples_df[["title", "content", "theme_main_filled", "theme_sub_filled", "score"]].to_dict(orient="records")
+    refs = df[(df[FIELDS["content"]].astype(str).str.len() > 40)].sort_values("_score", ascending=False).head(12)
+    reference_samples = refs[[FIELDS["title"], FIELDS["content"], FIELDS["theme_main"]]].rename(columns={
+        FIELDS["title"]: "title",
+        FIELDS["content"]: "content",
+        FIELDS["theme_main"]: "theme_main",
+    }).to_dict(orient="records")
 
-    feedback_df = df[(df["review_feedback"].str.len() > 0) | (df["manual_score"] > 0)].copy()
-    feedback_pool = feedback_df[["title", "manual_score", "review_feedback", "good_points", "bad_points", "revision_advice"]].tail(20).to_dict(orient="records")
-
-    top_titles = df.sort_values("score", ascending=False)["title"].head(12).tolist()
+    feedback_sub = df[
+        (df[FIELDS["review_feedback"]].astype(str).str.strip() != "") |
+        (df[FIELDS["manual_score"]] > 0)
+    ].copy()
+    feedback_pool = feedback_sub[[FIELDS["title"], FIELDS["manual_score"], FIELDS["review_feedback"], FIELDS["good_points"], FIELDS["bad_points"], FIELDS["revision_advice"]]].rename(columns={
+        FIELDS["title"]: "title",
+        FIELDS["manual_score"]: "manual_score",
+        FIELDS["review_feedback"]: "review_feedback",
+        FIELDS["good_points"]: "good_points",
+        FIELDS["bad_points"]: "bad_points",
+        FIELDS["revision_advice"]: "revision_advice",
+    }).sort_values("manual_score", ascending=False).head(15).to_dict(orient="records")
 
     return {
+        "top_themes": [x["theme"] for x in theme_stats[:5]],
         "theme_stats": theme_stats,
-        "title_patterns": title_patterns,
-        "top_titles": top_titles,
+        "title_patterns": pattern_counter,
+        "top_titles": top_df[FIELDS["title"]].head(12).tolist(),
         "reference_samples": reference_samples,
         "feedback_pool": feedback_pool,
-        "df": df,
     }
 
 
 # =========================
-# 周计划与生成
+# LLM 调用：通用 HTTP API
 # =========================
-def make_weekly_topic_plan(analysis: dict) -> List[dict]:
-    stats = [x for x in analysis["theme_stats"] if x["theme"] != "其他"]
-    themes = [x["theme"] for x in stats[:4]]
-    if len(themes) < 4:
-        themes = themes + ["AI芯片/算力/数据中心", "Agent/自动化/企业入口", "岗位/就业/组织变化", "美国AI情报体系"]
-        themes = themes[:4]
 
-    # 最近14天写得过多的主题适度降频
-    recent_hot = {x["theme"]: x["recent_count_14d"] for x in stats}
-    themes = sorted(themes, key=lambda x: recent_hot.get(x, 0))
+def extract_json_block(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```json"):
+        text = text[len("```json"):].strip()
+    elif text.startswith("```"):
+        text = text[len("```"):].strip()
+    if text.endswith("```"):
+        text = text[:-3].strip()
 
+    start_list = text.find("[")
+    start_obj = text.find("{")
+    starts = [x for x in [start_list, start_obj] if x != -1]
+    if not starts:
+        return text
+    start = min(starts)
+
+    end_list = text.rfind("]")
+    end_obj = text.rfind("}")
+    end = max(end_list, end_obj)
+    if end > start:
+        return text[start:end + 1]
+    return text
+
+
+def llm_json(system_prompt: str, user_prompt: str):
+    if not LLM_API_KEY:
+        raise RuntimeError("缺少 LLM_API_KEY 或 ZAI_API_KEY")
+
+    url = f"{LLM_BASE_URL}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.8,
+    }
+
+    resp = requests.post(url, headers=headers, json=payload, timeout=180)
+    resp.raise_for_status()
+    data = resp.json()
+
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except Exception:
+        raise RuntimeError(f"模型返回异常: {data}")
+
+    json_text = extract_json_block(content)
+    return json.loads(json_text)
+
+
+# =========================
+# 生成周计划与 7 篇笔记
+# =========================
+
+def make_weekly_topic_plan(analysis: dict) -> list[dict]:
+    top = analysis["top_themes"][:4]
+    while len(top) < 4:
+        top.append("其他")
     plan = [
-        {"day": "周一", "theme_main": themes[0], "theme_sub": "趋势判断"},
-        {"day": "周二", "theme_main": themes[1], "theme_sub": "关键矛盾"},
-        {"day": "周三", "theme_main": themes[2], "theme_sub": "岗位/组织影响"},
-        {"day": "周四", "theme_main": themes[0], "theme_sub": "产业链变化"},
-        {"day": "周五", "theme_main": themes[3], "theme_sub": "制度/国家能力"},
-        {"day": "周六", "theme_main": themes[1], "theme_sub": "企业入口/平台竞争"},
-        {"day": "周日", "theme_main": themes[2], "theme_sub": "延展判断"},
+        {"day": "周一", "theme_main": top[0], "theme_sub": "趋势判断"},
+        {"day": "周二", "theme_main": top[1], "theme_sub": "关键矛盾"},
+        {"day": "周三", "theme_main": top[2], "theme_sub": "岗位影响"},
+        {"day": "周四", "theme_main": top[0], "theme_sub": "产业链变化"},
+        {"day": "周五", "theme_main": top[3], "theme_sub": "制度/国家能力"},
+        {"day": "周六", "theme_main": top[1], "theme_sub": "企业入口/平台竞争"},
+        {"day": "周日", "theme_main": top[2], "theme_sub": "延展判断"},
     ]
-    return plan[:WEEKLY_COUNT]
+    return plan
 
 
-def build_note_prompt(topic_item: dict, reference_samples: list, feedback_pool: list, used_titles: list) -> str:
+def next_week_dates() -> list[str]:
+    today = datetime.now().date()
+    days_to_next_monday = (7 - today.weekday()) % 7
+    if days_to_next_monday == 0:
+        days_to_next_monday = 7
+    monday = today + timedelta(days=days_to_next_monday)
+    return [(monday + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+
+
+def build_note_prompt(topic_item: dict, analysis: dict, used_titles: list[str], used_briefs: list[str]) -> str:
     return f"""
 你是今日头条科技评论作者，请围绕给定主题写一篇笔记。
 
 要求：
-1. 字数控制在 {MIN_NOTE_LEN}-{MAX_NOTE_LEN} 字，绝不能超过 {MAX_NOTE_LEN} 字
+1. 字数控制在 700-1200 字，绝不能超过 1200 字
 2. 开头第一段直接给判断
-3. 风格是判断型、分析型、克制表达，不要写成资讯复述
-4. 必须围绕一个清晰的核心判断展开，不要来回重复同一个意思
-5. 结尾给出一句明确判断，不要喊口号
-6. 尽量靠近这些高表现标题结构：为什么……却…… / 不是……而是…… / 真正……可能不是…… / 真正变化已经来了
-7. 不要与这些历史标题或本周已生成标题重复：{json.dumps(used_titles, ensure_ascii=False)}
-8. 主题是体系化展开，不是把旧内容换个壳重写
+3. 风格是判断型、分析型、克制表达
+4. 不能写成资讯复述
+5. 标题尽量靠近这些高表现结构：{json.dumps(analysis['title_patterns'], ensure_ascii=False)}
+6. 不要与这些历史标题或本周已生成标题重复：{json.dumps((analysis['top_titles'][:20] + used_titles), ensure_ascii=False)}
+7. 不要围绕同一个判断反复换壳，已生成笔记摘要如下：{json.dumps(used_briefs, ensure_ascii=False)}
+8. 可以围绕主题展开，但必须给出新的角度、新的核心判断
+9. 输出严格 JSON
 
 本次主题：
 {json.dumps(topic_item, ensure_ascii=False)}
 
-参考高分样本：
-{json.dumps(reference_samples[:5], ensure_ascii=False)}
+高分样本参考：
+{json.dumps(analysis['reference_samples'][:5], ensure_ascii=False)}
 
 人工反馈参考：
-{json.dumps(feedback_pool[:8], ensure_ascii=False)}
+{json.dumps(analysis['feedback_pool'][:8], ensure_ascii=False)}
 
-请只输出 JSON：
+请输出：
 {{
   "title": "",
   "content": "",
   "theme_main": "{topic_item['theme_main']}",
-  "theme_sub": "{topic_item['theme_sub']}"
+  "theme_sub": "{topic_item['theme_sub']}",
+  "core_angle": "用一句话概括这篇的核心判断"
 }}
 """.strip()
 
 
-def llm_json(system_prompt: str, user_prompt: str) -> dict:
-    if client is None:
-        raise ValueError("未配置 ZAI_API_KEY")
-    resp = client.responses.create(
-        model=ZAI_MODEL,
-        input=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    )
-    text = resp.output_text.strip()
-    # 兜底去代码块
-    text = re.sub(r"^```json", "", text).strip()
-    text = re.sub(r"```$", "", text).strip()
-    return json.loads(text)
+def generate_weekly_notes(analysis: dict) -> list[dict]:
+    topic_plan = make_weekly_topic_plan(analysis)
+    dates = next_week_dates()
+    notes = []
+    used_titles = []
+    used_briefs = []
 
-
-def generate_weekly_notes(analysis: dict) -> List[dict]:
-    plan = make_weekly_topic_plan(analysis)
-    reference_samples = analysis["reference_samples"]
-    feedback_pool = analysis["feedback_pool"]
-    used_titles = analysis["top_titles"][:]
-
-    results = []
-    for item in plan:
-        prompt = build_note_prompt(item, reference_samples, feedback_pool, used_titles)
-        note = llm_json(
-            "你是擅长今日头条判断型科技笔记的中文作者。",
-            prompt
-        )
+    for i, topic in enumerate(topic_plan):
+        topic["planned_publish_date"] = dates[i]
+        system_prompt = "你是擅长今日头条判断型科技笔记的中文作者。"
+        user_prompt = build_note_prompt(topic, analysis, used_titles, used_briefs)
+        note = llm_json(system_prompt, user_prompt)
+        note["planned_publish_date"] = topic["planned_publish_date"]
+        note["review_status"] = "待审"
+        note["validation_status"] = "待校验"
+        notes.append(note)
         used_titles.append(note.get("title", ""))
-        results.append(note)
-        time.sleep(0.5)
-    return results
+        used_briefs.append(note.get("core_angle", ""))
+    return notes
 
 
 # =========================
-# 校验
+# 去重与校验
 # =========================
-def find_duplicate_title(title: str, history_titles: List[str]) -> Optional[str]:
-    best_match = None
-    best_score = 0.0
-    for old in history_titles:
-        s = jaccard_similarity(title, old)
-        if s > best_score:
-            best_score = s
-            best_match = old
-    if best_score >= SIMILARITY_THRESHOLD:
-        return best_match
-    return None
+
+def normalize_text(s: str) -> str:
+    s = str(s or "")
+    s = re.sub(r"\s+", "", s)
+    return s
 
 
-def validate_notes(new_notes: List[dict], history_df: pd.DataFrame) -> List[dict]:
-    history_titles = history_df["title"].astype(str).tolist() if not history_df.empty else []
-    passed = []
-    weekly_theme_seen = set()
+def jaccard_sim(a: str, b: str) -> float:
+    sa = set(normalize_text(a))
+    sb = set(normalize_text(b))
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
+
+
+def validate_notes(new_notes: list[dict], history_df: pd.DataFrame) -> list[dict]:
+    history_titles = history_df[FIELDS["title"]].astype(str).tolist()
+    history_texts = history_df[FIELDS["content"]].astype(str).tolist()
+
+    valid_notes = []
+    week_titles = []
+    week_angles = []
 
     for note in new_notes:
         title = str(note.get("title", "")).strip()
         content = str(note.get("content", "")).strip()
-        theme_main = str(note.get("theme_main", "")).strip()
-        theme_sub = str(note.get("theme_sub", "")).strip()
+        angle = str(note.get("core_angle", "")).strip()
 
-        note["valid"] = True
-        note["validation_status"] = "通过"
-        note["duplicate_with"] = ""
+        reason = "通过"
+        duplicate_with = ""
 
-        if not title or not content:
-            note["valid"] = False
-            note["validation_status"] = "标题或正文为空"
-            continue
+        if len(content) > 1200:
+            reason = "超过字数"
+        else:
+            for h in history_titles:
+                if jaccard_sim(title, h) >= 0.72:
+                    reason = "标题重复"
+                    duplicate_with = h
+                    break
 
-        if len(content) > MAX_NOTE_LEN:
-            note["valid"] = False
-            note["validation_status"] = f"正文超过{MAX_NOTE_LEN}字"
-            continue
+        if reason == "通过":
+            for htxt, htitle in zip(history_texts, history_titles):
+                if len(htxt) > 40 and jaccard_sim(content[:220], htxt[:220]) >= 0.72:
+                    reason = "内容疑似重复"
+                    duplicate_with = htitle
+                    break
 
-        if len(content) < MIN_NOTE_LEN:
-            note["valid"] = False
-            note["validation_status"] = f"正文少于{MIN_NOTE_LEN}字"
-            continue
+        if reason == "通过":
+            for wt in week_titles:
+                if jaccard_sim(title, wt) >= 0.68:
+                    reason = "标题重复"
+                    duplicate_with = wt
+                    break
 
-        dup = find_duplicate_title(title, history_titles + [x["title"] for x in passed])
-        if dup:
-            note["valid"] = False
-            note["validation_status"] = "标题相似重复"
-            note["duplicate_with"] = dup
-            continue
+        if reason == "通过":
+            for wa in week_angles:
+                if jaccard_sim(angle, wa) >= 0.65 and note.get("theme_main") == valid_notes[-1].get("theme_main") if valid_notes else False:
+                    reason = "主题过度重复"
+                    duplicate_with = wa
+                    break
 
-        theme_key = (theme_main, theme_sub)
-        if theme_key in weekly_theme_seen:
-            note["valid"] = False
-            note["validation_status"] = "本周主题过度重复"
-            continue
+        note["validation_status"] = reason
+        note["duplicate_with"] = duplicate_with
 
-        # 内容重复粗检：与历史高分正文首段高度相似时拦截
-        history_contents = history_df[history_df["content"].str.len() > 80]["content"].astype(str).head(50).tolist()
-        first_120 = content[:120]
-        content_dup = None
-        for hc in history_contents:
-            if jaccard_similarity(first_120, hc[:120]) >= 0.86:
-                content_dup = hc[:80]
-                break
-        if content_dup:
-            note["valid"] = False
-            note["validation_status"] = "正文疑似重复"
-            note["duplicate_with"] = content_dup
-            continue
+        if reason == "通过":
+            valid_notes.append(note)
+            week_titles.append(title)
+            week_angles.append(angle)
 
-        weekly_theme_seen.add(theme_key)
-        passed.append(note)
-
-    return passed
+    return valid_notes
 
 
 # =========================
-# 回写原多维表格
+# 写回多维表格
 # =========================
-def write_notes_back_to_bitable(valid_notes: List[dict]) -> None:
-    if not valid_notes:
-        log("没有可写回的笔记")
-        return
 
-    dates = next_week_dates(count=len(valid_notes))
-    week_label = batch_week_label()
+def get_batch_week() -> str:
+    now = datetime.now().isocalendar()
+    return f"{now.year}-W{int(now.week):02d}"
+
+
+def write_notes_back_to_bitable(notes: list[dict]):
+    batch_week = get_batch_week()
     records = []
-
-    for idx, note in enumerate(valid_notes):
-        record = {
-            FIELDS["title"]: note["title"],
-            FIELDS["content"]: note["content"],
+    for note in notes:
+        fields = {
+            FIELDS["title"]: note.get("title", ""),
+            FIELDS["content"]: note.get("content", ""),
             FIELDS["theme_main"]: note.get("theme_main", ""),
             FIELDS["theme_sub"]: note.get("theme_sub", ""),
             FIELDS["is_generated"]: "是",
-            FIELDS["batch_week"]: week_label,
-            FIELDS["planned_publish_date"]: dates[idx],
-            FIELDS["review_status"]: "待审",
-            FIELDS["review_feedback"]: "",
-            FIELDS["manual_score"]: 0,
-            FIELDS["validation_status"]: note.get("validation_status", "通过"),
+            FIELDS["batch_week"]: batch_week,
+            FIELDS["planned_publish_date"]: note.get("planned_publish_date", ""),
+            FIELDS["validation_status"]: note.get("validation_status", "待人工复核"),
             FIELDS["duplicate_with"]: note.get("duplicate_with", ""),
+            FIELDS["review_status"]: "待审",
+            FIELDS["publish_time"]: note.get("planned_publish_date", ""),
+            FIELDS["is_published"]: "否",
         }
-        records.append(record)
-
+        records.append(fields)
     batch_create_records(records)
-    log(f"已回写 {len(records)} 篇到原多维表格")
+    log(f"已写回多维表格 {len(records)} 条")
 
 
 # =========================
-# 摘要推送
+# 飞书消息摘要
 # =========================
-def push_summary_to_feishu(valid_notes: List[dict]) -> None:
-    if not valid_notes:
-        push_to_feishu("【头条周稿生成】本周未生成通过校验的稿件。")
+
+def push_to_feishu(text: str):
+    if not FEISHU_WEBHOOK:
+        log("未配置 FEISHU_WEBHOOK，跳过摘要推送")
         return
-    dates = next_week_dates(count=len(valid_notes))
-    lines = ["【头条下周周稿已生成】"]
-    for i, note in enumerate(valid_notes, 1):
-        lines.append(f"{i}. {dates[i-1]} | {note['title']}")
-        lines.append(f"   主题：{note.get('theme_main','')} / {note.get('theme_sub','')}")
-    lines.append("\n请到多维表格里查看正文，并填写 review_status / review_feedback / manual_score。")
+    payload = {"msg_type": "text", "content": {"text": text}}
+    resp = requests.post(FEISHU_WEBHOOK, json=payload, timeout=30)
+    resp.raise_for_status()
+
+
+def push_summary_to_feishu(notes: list[dict]):
+    if not notes:
+        return
+    lines = ["【下周头条笔记计划】", ""]
+    for i, n in enumerate(notes, 1):
+        lines.append(f"{i}. {n.get('planned_publish_date', '')}｜{n.get('title', '')}")
+        lines.append(f"   主题：{n.get('theme_main', '')} / {n.get('theme_sub', '')}")
     push_to_feishu("\n".join(lines))
 
 
 # =========================
 # 主流程
 # =========================
-def run_weekly_generation() -> List[dict]:
+
+def run_weekly_generation() -> list[dict]:
     df = load_bitable_records()
-    df = clean_records(df)
+    df = clean_dataframe(df)
+    df = build_score(df)
     analysis = analyze_topic_system(df)
-
-    log(f"已读取历史记录 {len(df)} 条")
-    log(f"高表现主题：{[x['theme'] for x in analysis['theme_stats'][:5]]}")
-
+    log(f"高表现主题：{analysis['top_themes']}")
     raw_notes = generate_weekly_notes(analysis)
-    valid_notes = validate_notes(raw_notes, analysis["df"])
-
-    if len(valid_notes) < WEEKLY_COUNT:
-        log(f"首次通过校验 {len(valid_notes)} 篇，开始补写")
-        need = WEEKLY_COUNT - len(valid_notes)
-        # 从未使用过的主线补主题
-        used_theme_pairs = {(x["theme_main"], x["theme_sub"]) for x in valid_notes}
-        spare_plan = []
-        for item in make_weekly_topic_plan(analysis):
-            if (item["theme_main"], item["theme_sub"]) not in used_theme_pairs:
-                spare_plan.append(item)
-        while len(spare_plan) < need:
-            spare_plan.extend(make_weekly_topic_plan(analysis))
-        extra_notes = []
-        used_titles = analysis["top_titles"] + [x["title"] for x in valid_notes]
-        for item in spare_plan[:need * 2]:
-            prompt = build_note_prompt(item, analysis["reference_samples"], analysis["feedback_pool"], used_titles)
-            note = llm_json("你是擅长今日头条判断型科技笔记的中文作者。", prompt)
-            used_titles.append(note.get("title", ""))
-            extra_notes.append(note)
-            if len(extra_notes) >= need * 2:
-                break
-        valid_notes = validate_notes(valid_notes + extra_notes, analysis["df"])[:WEEKLY_COUNT]
-
+    valid_notes = validate_notes(raw_notes, df)
+    if not valid_notes:
+        raise RuntimeError("本轮生成全部未通过校验，请检查 prompt 或降低重复阈值")
     write_notes_back_to_bitable(valid_notes)
     push_summary_to_feishu(valid_notes)
     return valid_notes
 
 
 if __name__ == "__main__":
-    # 建议每周日定时执行
     notes = run_weekly_generation()
     print(json.dumps(notes, ensure_ascii=False, indent=2))
+
