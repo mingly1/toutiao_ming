@@ -22,22 +22,23 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install openai pandas python-dotenv requests
+          pip install -r requirements.txt
 
-      - name: Check files
+      - name: Show repo files
         run: |
+          pwd
           ls -la
-          python --version
+          find . -maxdepth 3 -type f
 
       - name: Run weekly writer
         env:
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_MODEL: ${{ secrets.ZAI_MODEL }}
-          ZAI_BASE_URL: ${{ secrets.ZAI_BASE_URL }}
+          ZAI_MODEL: glm-4.5-flash
+          ZAI_BASE_URL: https://open.bigmodel.cn/api/paas/v4/
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_BITABLE_APP_TOKEN: ${{ secrets.FEISHU_BITABLE_APP_TOKEN }}
           FEISHU_BITABLE_TABLE_ID: ${{ secrets.FEISHU_BITABLE_TABLE_ID }}
         run: |
-          python toutiao_ming/toutiao_weekly_writer.py
+          python toutiao_weekly_writer.py
