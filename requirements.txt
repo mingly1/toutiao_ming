@@ -2,3 +2,4 @@ openai
 pandas
 python-dotenv
 requests
+json-repair
