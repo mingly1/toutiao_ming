@@ -328,60 +328,65 @@ def analyze_topic_system(df: pd.DataFrame) -> dict:
 # =========================
 # LLM 调用：通用 HTTP API
 # =========================
-
-def extract_json_block(text: str) -> str:
+def extract_json_text(text: str) -> str:
     text = text.strip()
+
     if text.startswith("```json"):
         text = text[len("```json"):].strip()
     elif text.startswith("```"):
         text = text[len("```"):].strip()
+
     if text.endswith("```"):
         text = text[:-3].strip()
 
-    start_list = text.find("[")
-    start_obj = text.find("{")
-    starts = [x for x in [start_list, start_obj] if x != -1]
-    if not starts:
-        return text
-    start = min(starts)
-
-    end_list = text.rfind("]")
-    end_obj = text.rfind("}")
-    end = max(end_list, end_obj)
-    if end > start:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
         return text[start:end + 1]
-    return text
+
+    raise ValueError(f"未找到有效 JSON：{text[:500]}")
 
 
-def llm_json(system_prompt: str, user_prompt: str):
-    if not LLM_API_KEY:
-        raise RuntimeError("缺少 LLM_API_KEY 或 ZAI_API_KEY")
-
-    url = f"{LLM_BASE_URL}/chat/completions"
+def llm_json(system_prompt: str, user_prompt: str) -> dict:
+    url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
     headers = {
         "Authorization": f"Bearer {LLM_API_KEY}",
         "Content-Type": "application/json",
     }
+
     payload = {
         "model": LLM_MODEL,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.8,
+        "temperature": 0.7,
+        "max_tokens": 1800
     }
 
-    resp = requests.post(url, headers=headers, json=payload, timeout=180)
-    resp.raise_for_status()
-    data = resp.json()
+    last_error = None
 
-    try:
-        content = data["choices"][0]["message"]["content"]
-    except Exception:
-        raise RuntimeError(f"模型返回异常: {data}")
+    for attempt in range(4):
+        try:
+            resp = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=(30, 240),   # 连接超时 30s，读取超时 240s
+            )
+            resp.raise_for_status()
+            data = resp.json()
 
-    json_text = extract_json_block(content)
-    return json.loads(json_text)
+            content = data["choices"][0]["message"]["content"]
+            return json.loads(extract_json_text(content))
+
+        except Exception as e:
+            last_error = e
+            wait_s = 5 * (attempt + 1)
+            print(f"[llm_json] 第 {attempt + 1} 次请求失败：{e}，{wait_s}s 后重试")
+            time.sleep(wait_s)
+
+    raise last_error
 
 
 # =========================
@@ -448,24 +453,43 @@ def build_note_prompt(topic_item: dict, analysis: dict, used_titles: list[str], 
 """.strip()
 
 
-def generate_weekly_notes(analysis: dict) -> list[dict]:
+def generate_weekly_notes(analysis: dict) -> list:
     topic_plan = make_weekly_topic_plan(analysis)
-    dates = next_week_dates()
     notes = []
-    used_titles = []
-    used_briefs = []
 
-    for i, topic in enumerate(topic_plan):
-        topic["planned_publish_date"] = dates[i]
-        system_prompt = "你是擅长今日头条判断型科技笔记的中文作者。"
-        user_prompt = build_note_prompt(topic, analysis, used_titles, used_briefs)
+    for item in topic_plan:
+        system_prompt = "你是今日头条科技评论作者，擅长判断型、分析型短文写作。"
+
+        user_prompt = f"""
+请围绕下面这个主题写一篇今日头条笔记。
+
+要求：
+1. 标题有判断感，但不要重复历史标题
+2. 正文控制在 800-1100 字之间，绝不能超过 1200 字
+3. 开头第一段直接给判断
+4. 不要复述新闻，要写成分析评论
+5. 结尾要有一句明确判断
+6. 输出 JSON：
+{{
+  "title": "",
+  "content": "",
+  "theme_main": "{item['theme_main']}",
+  "theme_sub": "{item['theme_sub']}"
+}}
+
+主题信息：
+{json.dumps(item, ensure_ascii=False)}
+
+高表现标题模式参考：
+{json.dumps(analysis['top_title_patterns'] if 'top_title_patterns' in analysis else analysis.get('top_patterns', {}), ensure_ascii=False)}
+
+近期高表现标题参考（最多3条）：
+{json.dumps(analysis.get('top_titles', [])[:3], ensure_ascii=False)}
+"""
+
         note = llm_json(system_prompt, user_prompt)
-        note["planned_publish_date"] = topic["planned_publish_date"]
-        note["review_status"] = "待审"
-        note["validation_status"] = "待校验"
         notes.append(note)
-        used_titles.append(note.get("title", ""))
-        used_briefs.append(note.get("core_angle", ""))
+
     return notes
 
 
