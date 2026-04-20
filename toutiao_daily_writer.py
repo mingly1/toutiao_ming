@@ -15,7 +15,7 @@ TZ = ZoneInfo(APP_TIMEZONE)
 
 ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "").strip()
 ZHIPU_BASE_URL = os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4").rstrip("/")
-ZHIPU_MODEL = os.getenv("ZHIPU_MODEL", "glm-4.7-flash").strip()
+ZHIPU_MODEL = os.getenv("ZHIPU_MODEL", "glm-4-flash").strip()
 
 FEISHU_WEBHOOK = os.getenv("FEISHU_WEBHOOK", "")
 FEISHU_APP_ID = os.getenv("FEISHU_APP_ID", "")
