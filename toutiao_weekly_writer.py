@@ -348,6 +348,14 @@ def extract_json_text(text: str) -> str:
 
 
 def llm_json(system_prompt: str, user_prompt: str) -> dict:
+    def normalize_result(obj):
+        if isinstance(obj, list):
+            if not obj:
+                raise ValueError("模型返回空 list")
+            obj = obj[0]
+        if not isinstance(obj, dict):
+            raise ValueError(f"模型返回非 dict 类型: {type(obj)}，内容: {obj}")
+        return obj
     url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
     headers = {
         "Authorization": f"Bearer {LLM_API_KEY}",
