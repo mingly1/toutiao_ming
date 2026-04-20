@@ -13,9 +13,9 @@ from zoneinfo import ZoneInfo
 APP_TIMEZONE = os.getenv("APP_TIMEZONE", "Asia/Shanghai")
 TZ = ZoneInfo(APP_TIMEZONE)
 
-LLM_API_KEY = os.getenv("LLM_API_KEY") or os.getenv("ZAI_API_KEY", "")
-LLM_BASE_URL = (os.getenv("LLM_BASE_URL") or os.getenv("ZAI_BASE_URL") or "https://open.bigmodel.cn/api/paas/v4/").rstrip("/")
-LLM_MODEL = os.getenv("LLM_MODEL") or os.getenv("ZAI_MODEL") or "glm-4.7-flash"
+ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "").strip()
+ZHIPU_BASE_URL = os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4").rstrip("/")
+ZHIPU_MODEL = os.getenv("ZHIPU_MODEL", "glm-4.7-flash").strip()
 
 FEISHU_WEBHOOK = os.getenv("FEISHU_WEBHOOK", "")
 FEISHU_APP_ID = os.getenv("FEISHU_APP_ID", "")
@@ -423,20 +423,23 @@ def _parse_json_result(content_text: str) -> dict:
     raise ValueError(f"JSON 解析失败，前500字符: {content[:500]}")
 
 
-def llm_json(system_prompt: str, user_prompt: str) -> dict:
-    url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
+def llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 1800) -> dict:
+    if not ZHIPU_API_KEY:
+        raise RuntimeError("未配置 ZHIPU_API_KEY，请检查 GitHub Secrets")
+
+    url = f"{ZHIPU_BASE_URL}/chat/completions"
     headers = {
-        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Authorization": f"Bearer {ZHIPU_API_KEY}",
         "Content-Type": "application/json",
     }
     payload = {
-        "model": LLM_MODEL,
+        "model": ZHIPU_MODEL,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.5,
-        "max_tokens": 1800,
+        "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
         "thinking": {"type": "disabled"},
     }
@@ -445,6 +448,12 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
     for attempt in range(5):
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=(30, 240))
+
+            if resp.status_code == 401:
+                raise RuntimeError(
+                    f"智谱 API 鉴权失败(401)，请检查 ZHIPU_API_KEY。响应片段: {resp.text[:300]}"
+                )
+
             resp.raise_for_status()
             data = resp.json()
 
@@ -460,6 +469,8 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
 
             return _parse_json_result(content_text)
 
+        except RuntimeError:
+            raise
         except Exception as e:
             last_error = e
             wait_s = 5 * (attempt + 1)
