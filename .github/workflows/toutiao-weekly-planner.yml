@@ -1,0 +1,38 @@
+name: toutiao-weekly-planner
+
+on:
+  schedule:
+    - cron: "0 13 * * 0"   # 北京时间周日 21:00
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      APP_TIMEZONE: Asia/Shanghai
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      LLM_MODEL: glm-4.7-flash
+      LLM_BASE_URL: https://open.bigmodel.cn/api/paas/v4/
+      FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+      FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+      FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+      FEISHU_BITABLE_APP_TOKEN: ${{ secrets.FEISHU_BITABLE_APP_TOKEN }}
+      FEISHU_BITABLE_TABLE_ID: ${{ secrets.FEISHU_BITABLE_TABLE_ID }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run weekly planner
+        run: python toutiao_weekly_planner.py
