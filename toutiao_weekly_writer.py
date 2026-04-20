@@ -410,7 +410,7 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             # ---- 多级修复尝试 ----
             # 尝试 1：直接解析
             try:
-                result = json.loads(repaired)
+                result = json.loads(json_text)
                 if isinstance(result, list):
                     if not result:
                         raise ValueError("模型返回空 list")
@@ -440,7 +440,7 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             repaired = re.sub(r'":\s*"([^"\\]*(?:\\.[^"\\]*)*)"', escape_newlines_in_strings, repaired, flags=re.S)
 
             try:
-                result = json.loads(json_text)
+                result = json.loads(repaired)
                 if isinstance(result, list):
                     if not result:
                         raise ValueError("模型返回空 list")
@@ -455,7 +455,8 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             try:
                 from json_repair import repair_json
                 repaired_by_lib = repair_json(json_text)
-                return json.loads(repaired_by_lib)
+                result = json.loads(repaired_by_lib)
+                return normalize_result(result)
             except ImportError:
                 print("[llm_json] 未安装 json_repair 库，跳过此修复步骤")
             except Exception:
@@ -530,10 +531,10 @@ def build_note_prompt(topic_item: dict, analysis: dict, used_titles: list[str], 
             {json.dumps(topic_item, ensure_ascii=False)}
             
             高分样本参考：
-            {json.dumps(analysis['reference_samples'][:5], ensure_ascii=False)}
+            {json.dumps(analysis['reference_samples'][:2], ensure_ascii=False)}
             
             人工反馈参考：
-            {json.dumps(analysis['feedback_pool'][:8], ensure_ascii=False)}
+            {json.dumps(analysis['feedback_pool'][:3], ensure_ascii=False)}
             
             请输出：
             {{
@@ -551,6 +552,7 @@ def generate_weekly_notes(analysis: dict) -> list:
     notes = []
     used_titles = []
     used_briefs = []
+    planned_dates = next_week_dates()
 
     for item in topic_plan:
         system_prompt = "你是今日头条科技评论作者，擅长判断型、分析型短文写作。"
@@ -571,8 +573,10 @@ def generate_weekly_notes(analysis: dict) -> list:
 
         if not isinstance(note, dict):
             raise ValueError(f"模型返回类型异常: {type(note)}, 内容: {note}")
-
+       
+        note["planned_publish_date"] = planned_dates[len(notes)]
         notes.append(note)
+
 
         used_titles.append(note.get("title", ""))
         if note.get("core_angle"):
