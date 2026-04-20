@@ -13,7 +13,7 @@ jobs:
       APP_TIMEZONE: Asia/Shanghai
       ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
       ZHIPU_BASE_URL: https://open.bigmodel.cn/api/paas/v4
-      ZHIPU_MODEL: glm-4.7-flash
+      ZHIPU_MODEL: glm-4-flash
       FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
       FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
       FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
