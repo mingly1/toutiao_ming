@@ -423,13 +423,15 @@ def _parse_json_result(content_text: str) -> dict:
     raise ValueError(f"JSON 解析失败，前500字符: {content[:500]}")
 
 
-def llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 1800) -> dict:
-    if not ZHIPU_API_KEY:
+def llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 900) -> dict:
+    print("[DEBUG] llm_json version: 2026-04-20-timeout-fix")
+
+    if not ZHIPU_API_KEY or not ZHIPU_API_KEY.strip():
         raise RuntimeError("未配置 ZHIPU_API_KEY，请检查 GitHub Secrets")
 
     url = f"{ZHIPU_BASE_URL}/chat/completions"
     headers = {
-        "Authorization": f"Bearer {ZHIPU_API_KEY}",
+        "Authorization": f"Bearer {ZHIPU_API_KEY.strip()}",
         "Content-Type": "application/json",
     }
     payload = {
@@ -438,20 +440,33 @@ def llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 1800) -> di
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.5,
+        "temperature": 0.4,
         "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
         "thinking": {"type": "disabled"},
     }
 
     last_error = None
-    for attempt in range(5):
-        try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=(30, 240))
+    max_retries = 2
 
-            if resp.status_code == 401:
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=(10, 45),
+            )
+
+            if resp.status_code in (401, 403):
                 raise RuntimeError(
-                    f"智谱 API 鉴权失败(401)，请检查 ZHIPU_API_KEY。响应片段: {resp.text[:300]}"
+                    f"智谱鉴权失败({resp.status_code})，停止重试。响应片段: {resp.text[:300]}"
+                )
+
+            if resp.status_code in (429, 500, 502, 503, 504):
+                raise requests.HTTPError(
+                    f"可重试状态码 {resp.status_code}: {resp.text[:300]}",
+                    response=resp,
                 )
 
             resp.raise_for_status()
@@ -471,10 +486,30 @@ def llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 1800) -> di
 
         except RuntimeError:
             raise
+
+        except (requests.Timeout, requests.ConnectionError) as e:
+            last_error = e
+            if attempt >= max_retries:
+                break
+            wait_s = 3 * (attempt + 1)
+            print(f"[llm_json] 网络/超时，第 {attempt + 1} 次失败：{e}，{wait_s}s 后重试")
+            time.sleep(wait_s)
+
+        except requests.HTTPError as e:
+            last_error = e
+            status = getattr(e.response, "status_code", None)
+            if status not in (429, 500, 502, 503, 504) or attempt >= max_retries:
+                break
+            wait_s = 5 * (attempt + 1)
+            print(f"[llm_json] HTTP 可重试错误，第 {attempt + 1} 次失败：{e}，{wait_s}s 后重试")
+            time.sleep(wait_s)
+
         except Exception as e:
             last_error = e
-            wait_s = 5 * (attempt + 1)
-            print(f"[llm_json] 第 {attempt + 1} 次请求失败：{e}，{wait_s}s 后重试")
+            if attempt >= max_retries:
+                break
+            wait_s = 3 * (attempt + 1)
+            print(f"[llm_json] 解析/其他错误，第 {attempt + 1} 次失败：{e}，{wait_s}s 后重试")
             time.sleep(wait_s)
 
     raise last_error
@@ -521,9 +556,9 @@ def build_plan_prompt(topic_item: dict, analysis: dict, used_titles: list[str], 
 1. 只做选题规划，不写正文
 2. 必须给出新角度、新判断，避免与历史高频标题重复
 3. 标题尽量靠近这些高表现结构：{json.dumps(analysis.get("title_patterns", {}), ensure_ascii=False)}
-4. 避免与这些历史高表现标题及本轮标题重复：{json.dumps((analysis.get("top_titles", [])[:20] + used_titles), ensure_ascii=False)}
+4. 避免与这些历史高表现标题及本轮标题重复：{json.dumps((analysis.get("top_titles", [])[:8] + used_titles), ensure_ascii=False)}
 5. 避免与本轮已经规划过的核心判断重复：{json.dumps(used_angles, ensure_ascii=False)}
-6. 结合这些高分样本的写法，但不要复述样本：{json.dumps(analysis.get("reference_samples", [])[:3], ensure_ascii=False)}
+6. 结合这些高分样本的写法，但不要复述样本：{json.dumps(analysis.get("reference_samples", [])[:1], ensure_ascii=False)}
 7. 只输出严格 JSON，不要加 markdown，不要加解释
 
 本次主题：
