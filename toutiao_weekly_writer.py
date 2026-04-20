@@ -410,7 +410,7 @@ def llm_json(system_prompt: str, user_prompt: str) -> dict:
             # ---- 多级修复尝试 ----
             # 尝试 1：直接解析
             try:
-                result = json.loads(json_text)
+                result = json.loads(repaired)
                 if isinstance(result, list):
                     if not result:
                         raise ValueError("模型返回空 list")
@@ -562,22 +562,21 @@ def generate_weekly_notes(analysis: dict) -> list:
             used_briefs=used_briefs,
         )
 
-    note = llm_json(system_prompt, user_prompt)
-    
-    # 兼容模型偶尔返回 list
-    if isinstance(note, list):
-        if len(note) == 0:
-            raise ValueError("模型返回了空 list")
-        note = note[0]
-    
-    if not isinstance(note, dict):
-        raise ValueError(f"模型返回类型异常: {type(note)}, 内容: {note}")
-    
-    notes.append(note)
-    
-    used_titles.append(note.get("title", ""))
-    if note.get("core_angle"):
-        used_briefs.append(note["core_angle"])
+        note = llm_json(system_prompt, user_prompt)
+
+        if isinstance(note, list):
+            if len(note) == 0:
+                raise ValueError("模型返回了空 list")
+            note = note[0]
+
+        if not isinstance(note, dict):
+            raise ValueError(f"模型返回类型异常: {type(note)}, 内容: {note}")
+
+        notes.append(note)
+
+        used_titles.append(note.get("title", ""))
+        if note.get("core_angle"):
+            used_briefs.append(note["core_angle"])
 
     return notes
 
@@ -605,19 +604,21 @@ def validate_notes(new_notes: list[dict], history_df: pd.DataFrame) -> list[dict
 
     valid_notes = []
     week_titles = []
-    week_angles.append((angle, note.get("theme_main", "")))
+    week_angles = []
 
     for note in new_notes:
         title = str(note.get("title", "")).strip()
         content = str(note.get("content", "")).strip()
         angle = str(note.get("core_angle", "")).strip()
+        theme_main = str(note.get("theme_main", "")).strip()
 
         reason = "通过"
         duplicate_with = ""
 
         if len(content) > 1200:
             reason = "超过字数"
-        else:
+
+        if reason == "通过":
             for h in history_titles:
                 if jaccard_sim(title, h) >= 0.72:
                     reason = "标题重复"
@@ -638,9 +639,9 @@ def validate_notes(new_notes: list[dict], history_df: pd.DataFrame) -> list[dict
                     duplicate_with = wt
                     break
 
-        if reason == "通过":
+        if reason == "通过" and angle:
             for wa, wtheme in week_angles:
-                if note.get("theme_main") == wtheme and jaccard_sim(angle, wa) >= 0.65:
+                if theme_main == wtheme and jaccard_sim(angle, wa) >= 0.65:
                     reason = "主题过度重复"
                     duplicate_with = wa
                     break
@@ -651,7 +652,7 @@ def validate_notes(new_notes: list[dict], history_df: pd.DataFrame) -> list[dict
         if reason == "通过":
             valid_notes.append(note)
             week_titles.append(title)
-            week_angles.append(angle)
+            week_angles.append((angle, theme_main))
 
     return valid_notes
 
