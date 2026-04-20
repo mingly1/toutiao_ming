@@ -11,9 +11,9 @@ jobs:
     timeout-minutes: 30
     env:
       APP_TIMEZONE: Asia/Shanghai
-      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-      LLM_MODEL: glm-4.7-flash
-      LLM_BASE_URL: https://open.bigmodel.cn/api/paas/v4/
+      ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+      ZHIPU_BASE_URL: https://open.bigmodel.cn/api/paas/v4
+      ZHIPU_MODEL: glm-4.7-flash
       FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
       FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
       FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
