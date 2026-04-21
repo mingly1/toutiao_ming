@@ -683,7 +683,7 @@ def write_plan_cards_to_bitable(cards: list[dict]):
             FIELDS["duplicate_with"]: "",
             FIELDS["review_status"]: "待生成",
             FIELDS["publish_time"]: card["planned_publish_date"],
-            FIELDS["is_published"]: False,,
+            FIELDS["is_published"]: False,
             FIELDS["generate_fail_reason"]: "",
         }
         fields[FIELDS["planned_publish_date"]] = date_str_to_ms(card["planned_publish_date"])
