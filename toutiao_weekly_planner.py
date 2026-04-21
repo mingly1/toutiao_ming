@@ -6,7 +6,7 @@ import requests
 import pandas as pd
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-
+import difflib
 # =========================
 # 环境变量
 # =========================
@@ -378,6 +378,139 @@ def analyze_topic_system(df: pd.DataFrame) -> dict:
     }
 
 
+
+BANNED_ANGLE_WORDS = [
+    "不是-而是", "为什么-却", "反转判断", "真正判断", "可能不是", "根本不是",
+    "趋势判断", "关键矛盾", "岗位影响", "产业链变化", "制度/国家能力", "延展判断"
+]
+
+GENERIC_WORDS = [
+    "生态构建", "生态融合", "伦理", "新治理模式", "人才结构优化",
+    "技术挑战", "模式崛起", "协同发展", "产业升级", "能力建设"
+]
+
+
+def normalize_text_for_compare(s: str) -> str:
+    s = str(s or "").strip().lower()
+    s = s.replace("反转判断：", "")
+    s = s.replace("反转判断:", "")
+    s = s.replace("判断：", "")
+    s = s.replace("判断:", "")
+    s = re.sub(r"[：:，。、“”‘’\"\'？?！!（）()\[\]·\-\s]+", "", s)
+    return s
+
+
+def text_similarity(a: str, b: str) -> float:
+    a_norm = normalize_text_for_compare(a)
+    b_norm = normalize_text_for_compare(b)
+    if not a_norm or not b_norm:
+        return 0.0
+    return difflib.SequenceMatcher(None, a_norm, b_norm).ratio()
+
+
+def is_similar_to_any(text: str, pool: list[str], threshold: float = 0.72) -> tuple[bool, str]:
+    for x in pool:
+        if text_similarity(text, x) >= threshold:
+            return True, x
+    return False, ""
+
+
+def is_valid_core_angle(core_angle: str) -> tuple[bool, str]:
+    s = str(core_angle or "").strip()
+    if not s:
+        return False, "core_angle 为空"
+
+    if len(s) < 12:
+        return False, "core_angle 太短，不像完整判断句"
+
+    for bad in BANNED_ANGLE_WORDS:
+        if s == bad or bad in s:
+            return False, f"core_angle 含模板词：{bad}"
+
+    # 至少像一句完整判断，而不是一个标签
+    judgment_markers = ["真正", "本质", "关键", "不是", "而是", "正在", "会", "将", "意味着", "核心"]
+    if not any(m in s for m in judgment_markers):
+        return False, "core_angle 不像明确判断句"
+
+    return True, ""
+
+
+def is_generic_angle(core_angle: str) -> tuple[bool, str]:
+    s = str(core_angle or "").strip()
+    hit_words = [w for w in GENERIC_WORDS if w in s]
+    # 命中空泛词且整体又很短，判为过空
+    if hit_words and len(s) < 26:
+        return True, f"core_angle 过泛，命中词：{','.join(hit_words)}"
+    return False, ""
+
+
+def is_valid_title(title: str) -> tuple[bool, str]:
+    s = str(title or "").strip()
+    if not s:
+        return False, "标题为空"
+    if len(s) < 14:
+        return False, "标题太短"
+    if s.count("？") + s.count("?") > 1:
+        return False, "标题问号过多"
+    if "反转判断" in s:
+        return False, "标题不应包含提示词“反转判断”"
+    return True, ""
+
+
+def validate_plan_card(
+    card: dict,
+    used_titles: list[str],
+    used_angles: list[str],
+    theme_cards: list[dict],
+    history_titles: list[str],
+) -> tuple[bool, str]:
+    title = str(card.get("draft_title", "")).strip()
+    angle = str(card.get("core_angle", "")).strip()
+    theme_main = str(card.get("theme_main", "")).strip()
+
+    ok, reason = is_valid_title(title)
+    if not ok:
+        return False, reason
+
+    ok, reason = is_valid_core_angle(angle)
+    if not ok:
+        return False, reason
+
+    generic, reason = is_generic_angle(angle)
+    if generic:
+        return False, reason
+
+    dup, hit = is_similar_to_any(title, used_titles, threshold=0.74)
+    if dup:
+        return False, f"与本轮标题过近：{hit}"
+
+    dup, hit = is_similar_to_any(title, history_titles, threshold=0.82)
+    if dup:
+        return False, f"与历史标题过近：{hit}"
+
+    dup, hit = is_similar_to_any(angle, used_angles, threshold=0.70)
+    if dup:
+        return False, f"与本轮核心判断过近：{hit}"
+
+    # 同一主题最多 2 篇，且不能是同一壳
+    same_theme = [x for x in theme_cards if x.get("theme_main") == theme_main]
+    if len(same_theme) >= 2:
+        return False, f"主题 {theme_main} 超过 2 篇"
+
+    for old in same_theme:
+        old_title = old.get("draft_title", "")
+        old_angle = old.get("core_angle", "")
+        if text_similarity(title, old_title) >= 0.68:
+            return False, f"同主题标题换壳重复：{old_title}"
+        if text_similarity(angle, old_angle) >= 0.66:
+            return False, f"同主题核心判断重复：{old_angle}"
+
+    return True, ""
+
+
+
+
+
 # =========================
 # LLM 调用（规划阶段）
 # =========================
@@ -569,41 +702,55 @@ def make_weekly_topic_plan(analysis: dict) -> list[dict]:
     top = analysis["top_themes"][:4]
     while len(top) < 4:
         top.append("其他")
-    return [
-        {"day": "周一", "theme_main": top[0], "theme_sub": "趋势判断"},
-        {"day": "周二", "theme_main": top[1], "theme_sub": "关键矛盾"},
-        {"day": "周三", "theme_main": top[2], "theme_sub": "岗位影响"},
-        {"day": "周四", "theme_main": top[0], "theme_sub": "产业链变化"},
-        {"day": "周五", "theme_main": top[3], "theme_sub": "制度/国家能力"},
-        {"day": "周六", "theme_main": top[1], "theme_sub": "企业入口/平台竞争"},
-        {"day": "周日", "theme_main": top[2], "theme_sub": "延展判断"},
-    ]
 
+    return [
+        {"day": "周一", "theme_main": top[0], "theme_sub": "趋势判断", "angle_hint": "判断未来一年的核心变化"},
+        {"day": "周二", "theme_main": top[1], "theme_sub": "关键矛盾", "angle_hint": "找出行业真正卡点"},
+        {"day": "周三", "theme_main": top[2], "theme_sub": "岗位影响", "angle_hint": "具体到先变化的岗位层"},
+        {"day": "周四", "theme_main": top[0], "theme_sub": "产业链变化", "angle_hint": "换一个不同于周一的产业链矛盾"},
+        {"day": "周五", "theme_main": top[3], "theme_sub": "制度/国家能力", "angle_hint": "从治理、执行或资源组织角度切"},
+        {"day": "周六", "theme_main": top[1], "theme_sub": "企业入口/平台竞争", "angle_hint": "从入口、工作流或平台归属切"},
+        {"day": "周日", "theme_main": top[2], "theme_sub": "延展判断", "angle_hint": "从个人分层、组织分层或长期影响切"},
+    ]
 
 def build_plan_prompt(topic_item: dict, analysis: dict, used_titles: list[str], used_angles: list[str]) -> str:
     return f"""
-你是今日头条科技评论作者的选题编辑，请为指定主题规划一条“可写成判断型文章”的选题卡。
-
-要求：
-1. 只做选题规划，不写正文
-2. 必须给出新角度、新判断，避免与历史高频标题重复
-3. 标题尽量靠近这些高表现结构：{json.dumps(analysis.get("title_patterns", {}), ensure_ascii=False)}
-4. 避免与这些历史高表现标题及本轮标题重复：{json.dumps((analysis.get("top_titles", [])[:8] + used_titles), ensure_ascii=False)}
-5. 避免与本轮已经规划过的核心判断重复：{json.dumps(used_angles, ensure_ascii=False)}
-6. 结合这些高分样本的写法，但不要复述样本：{json.dumps(analysis.get("reference_samples", [])[:1], ensure_ascii=False)}
-7. 只输出严格 JSON，不要加 markdown，不要加解释
-
-本次主题：
-{json.dumps(topic_item, ensure_ascii=False)}
-
-请输出：
-{{
-  "draft_title": "",
-  "core_angle": "",
-  "theme_main": "{topic_item['theme_main']}",
-  "theme_sub": "{topic_item['theme_sub']}"
-}}
-""".strip()
+    你是今日头条科技评论作者的选题编辑，请为指定主题规划一条“可写成判断型文章”的选题卡。
+    
+    要求：
+    1. 只做选题规划，不写正文
+    2. 必须给出新角度、新判断，避免与历史高频标题重复
+    3. 标题要像今日头条判断型标题，允许使用“不是…而是…”“真正…可能不是…”“为什么…却…”等结构
+    4. 但“核心判断”必须是完整判断句，不能写成“不是-而是”“为什么-却”这类结构标签
+    5. 不要输出“反转判断”“趋势判断”“关键矛盾”之类提示词
+    6. 同一主题下，如果本周已经规划过一次，就必须换一个新的矛盾点，不能只替换一个抽象名词
+    7. 禁止空泛表达，少用这些词直接充当判断：伦理、生态构建、模式崛起、人才结构优化、协同发展、能力建设
+    8. 标题尽量靠近这些高表现结构：{json.dumps(analysis.get("title_patterns", {}), ensure_ascii=False)}
+    9. 避免与这些历史高表现标题及本轮标题重复：{json.dumps((analysis.get("top_titles", [])[:12] + used_titles), ensure_ascii=False)}
+    10. 避免与本轮已经规划过的核心判断重复：{json.dumps(used_angles, ensure_ascii=False)}
+    11. 结合这些高分样本的写法，但不要复述样本：{json.dumps(analysis.get("reference_samples", [])[:2], ensure_ascii=False)}
+    12. 只输出严格 JSON，不要加 markdown，不要加解释
+    
+    本次主题：
+    {json.dumps(topic_item, ensure_ascii=False)}
+    本条优先角度：{topic_item.get("angle_hint", "")}
+    
+    输出要求补充说明：
+    - draft_title：给用户看的标题，必须具体、有矛盾点、能直接发
+    - core_angle：一句完整判断，说明这篇文章真正想证明什么，长度建议 18-40 字
+    - core_angle 不能是标题结构名，不能只是“不是-而是”
+    - 如果主题是“岗位/就业/组织变化”，尽量具体到哪类岗位、哪类组织层、哪种能力变化
+    - 如果主题是“AI芯片/算力/数据中心”，尽量具体到供电、上架、互联、散热、交付、利用率、生态等具体矛盾
+    - 如果主题是“美国AI情报体系”，尽量具体到国家能力、企业边界、数据调用权、军工关系、预算分配、情报流程等具体矛盾
+    
+    请输出：
+    {{
+      "draft_title": "",
+      "core_angle": "",
+      "theme_main": "{topic_item['theme_main']}",
+      "theme_sub": "{topic_item['theme_sub']}"
+    }}
+    """.strip()
 
 
 def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
@@ -612,31 +759,55 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
     cards = []
     used_titles = []
     used_angles = []
+    history_titles = analysis.get("top_titles", [])[:20]
 
     for i, item in enumerate(topic_plan):
         system_prompt = "你是科技评论账号的选题编辑，擅长生成判断型内容选题。"
-        user_prompt = build_plan_prompt(item, analysis, used_titles, used_angles)
-        plan = llm_json(system_prompt, user_prompt)
 
-        if not isinstance(plan, dict):
-            raise ValueError(f"选题规划返回异常类型: {type(plan)}")
+        last_reason = ""
+        success = False
 
-        card = {
-            "planned_publish_date": planned_dates[i],
-            "theme_main": str(plan.get("theme_main") or item["theme_main"]).strip(),
-            "theme_sub": str(plan.get("theme_sub") or item["theme_sub"]).strip(),
-            "draft_title": str(plan.get("draft_title", "")).strip(),
-            "core_angle": str(plan.get("core_angle", "")).strip(),
-        }
-        if not card["draft_title"] or not card["core_angle"]:
-            raise ValueError(f"选题规划缺失字段: {card}")
+        for attempt in range(4):
+            user_prompt = build_plan_prompt(item, analysis, used_titles, used_angles)
+            if last_reason:
+                user_prompt += f"\n\n上一版不合格，原因是：{last_reason}\n请重新生成，务必避开这个问题。"
 
-        cards.append(card)
-        used_titles.append(card["draft_title"])
-        used_angles.append(card["core_angle"])
+            plan = llm_json(system_prompt, user_prompt)
+
+            if not isinstance(plan, dict):
+                last_reason = f"返回异常类型: {type(plan)}"
+                continue
+
+            card = {
+                "planned_publish_date": planned_dates[i],
+                "theme_main": str(plan.get("theme_main") or item["theme_main"]).strip(),
+                "theme_sub": str(plan.get("theme_sub") or item["theme_sub"]).strip(),
+                "draft_title": str(plan.get("draft_title", "")).strip(),
+                "core_angle": str(plan.get("core_angle", "")).strip(),
+            }
+
+            ok, reason = validate_plan_card(
+                card=card,
+                used_titles=used_titles,
+                used_angles=used_angles,
+                theme_cards=cards,
+                history_titles=history_titles,
+            )
+            if not ok:
+                last_reason = reason
+                log(f"第{i+1}条选题第{attempt+1}次重试：{reason}")
+                continue
+
+            cards.append(card)
+            used_titles.append(card["draft_title"])
+            used_angles.append(card["core_angle"])
+            success = True
+            break
+
+        if not success:
+            raise ValueError(f"第{i+1}条选题连续生成失败，最后原因：{last_reason}")
 
     return cards
-
 
 def filter_existing_plans(cards: list[dict], history_df: pd.DataFrame) -> list[dict]:
     existing_dates = set(
