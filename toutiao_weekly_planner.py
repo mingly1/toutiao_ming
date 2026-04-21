@@ -189,6 +189,33 @@ def to_bool_yes(x) -> bool:
     return str(x).strip() in ["是", "yes", "YES", "true", "True", "1"]
 
 
+
+TZ = ZoneInfo(APP_TIMEZONE)
+
+def date_str_to_ms(s: str) -> int | None:
+    s = str(s or "").strip()
+    if not s:
+        return None
+    dt = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=TZ)
+    return int(dt.timestamp() * 1000)
+
+def normalize_date_for_compare(x) -> str:
+    if pd.isna(x) or x in ["", None]:
+        return ""
+    # 飞书 DateTime 常见返回毫秒时间戳
+    if isinstance(x, (int, float)) or str(x).isdigit():
+        try:
+            ts = int(float(x))
+            # 13位毫秒时间戳
+            if ts > 10**11:
+                return pd.to_datetime(ts, unit="ms").strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    try:
+        return pd.to_datetime(x, errors="coerce").strftime("%Y-%m-%d")
+    except Exception:
+        return str(x).strip()
+
 def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     numeric_keys = [
         "impressions", "reads", "ctr", "avg_read_time", "likes", "comments",
@@ -215,7 +242,12 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     df[FIELDS["is_expandable"]] = df[FIELDS["is_expandable"]].apply(to_bool_yes)
     df[FIELDS["is_generated"]] = df[FIELDS["is_generated"]].apply(to_bool_yes)
     df[FIELDS["is_published"]] = df[FIELDS["is_published"]].apply(to_bool_yes)
-
+   
+    col = df[FIELDS["publish_time"]]
+    num = pd.to_numeric(col, errors="coerce")
+    dt_from_ms = pd.to_datetime(num, unit="ms", errors="coerce")
+    dt_from_text = pd.to_datetime(col, errors="coerce")
+    
     df[FIELDS["publish_time"]] = pd.to_datetime(df[FIELDS["publish_time"]], errors="coerce")
     df["_publish_hour"] = df[FIELDS["publish_time"]].dt.hour
     return df
@@ -619,7 +651,7 @@ def filter_existing_plans(cards: list[dict], history_df: pd.DataFrame) -> list[d
 
     new_cards = []
     for card in cards:
-        date_str = card["planned_publish_date"]
+        date_str = normalize_date_for_compare(card["planned_publish_date"])
         if date_str in existing_dates or date_str in existing_generated_dates:
             log(f"跳过已存在计划日期：{date_str}")
             continue
@@ -642,7 +674,7 @@ def write_plan_cards_to_bitable(cards: list[dict]):
             FIELDS["theme_sub"]: card["theme_sub"],
             FIELDS["draft_title"]: card["draft_title"],
             FIELDS["core_angle"]: card["core_angle"],
-            FIELDS["is_generated"]: "否",
+            FIELDS["is_generated"]: False,
             FIELDS["batch_week"]: batch_week,
             FIELDS["plan_batch_week"]: batch_week,
             FIELDS["planned_publish_date"]: card["planned_publish_date"],
@@ -651,9 +683,11 @@ def write_plan_cards_to_bitable(cards: list[dict]):
             FIELDS["duplicate_with"]: "",
             FIELDS["review_status"]: "待生成",
             FIELDS["publish_time"]: card["planned_publish_date"],
-            FIELDS["is_published"]: "否",
+            FIELDS["is_published"]: False,,
             FIELDS["generate_fail_reason"]: "",
         }
+        fields[FIELDS["planned_publish_date"]] = date_str_to_ms(card["planned_publish_date"])
+        fields[FIELDS["publish_time"]] = ""
         records.append(fields)
 
     batch_create_records(records)
