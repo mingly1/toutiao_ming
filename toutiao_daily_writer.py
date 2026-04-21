@@ -621,13 +621,13 @@ def write_generated_note(record_id: str, note: dict):
         FIELDS["theme_main"]: note.get("theme_main", ""),
         FIELDS["theme_sub"]: note.get("theme_sub", ""),
         FIELDS["core_angle"]: note.get("core_angle", ""),
-        FIELDS["is_generated"]: "是",
+        FIELDS["is_generated"]: True,
         FIELDS["plan_status"]: "已生成",
         FIELDS["validation_status"]: note.get("validation_status", "通过"),
         FIELDS["duplicate_with"]: note.get("duplicate_with", ""),
         FIELDS["review_status"]: "待审",
         FIELDS["publish_time"]: note.get("planned_publish_date", ""),
-        FIELDS["is_published"]: "否",
+        FIELDS["is_published"]: False,
         FIELDS["generate_fail_reason"]: "",
     }
     update_record(record_id, fields)
