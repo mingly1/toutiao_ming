@@ -7,6 +7,7 @@ import pandas as pd
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import difflib
+
 # =========================
 # 环境变量
 # =========================
@@ -54,7 +55,6 @@ FIELDS = {
     "planned_publish_date": "planned_publish_date",
     "validation_status": "validation_status",
     "duplicate_with": "duplicate_with",
-    # 新增字段
     "core_angle": "core_angle",
     "draft_title": "draft_title",
     "plan_status": "plan_status",
@@ -134,9 +134,16 @@ def load_bitable_records() -> pd.DataFrame:
             break
         page_token = data.get("data", {}).get("page_token")
 
+    # 扁平化飞书文本字段
+    def _normalize_fs_val(val):
+        if isinstance(val, list) and len(val) > 0 and isinstance(val[0], dict) and "text" in val[0]:
+            return val[0]["text"]
+        return val
+
     rows = []
     for item in items:
-        fields = item.get("fields", {})
+        raw_fields = item.get("fields", {})
+        fields = {k: _normalize_fs_val(v) for k, v in raw_fields.items()}
         row = {"_record_id": item.get("record_id")}
         row.update(fields)
         rows.append(row)
@@ -189,33 +196,6 @@ def to_bool_yes(x) -> bool:
     return str(x).strip() in ["是", "yes", "YES", "true", "True", "1"]
 
 
-
-TZ = ZoneInfo(APP_TIMEZONE)
-
-def date_str_to_ms(s: str) -> int | None:
-    s = str(s or "").strip()
-    if not s:
-        return None
-    dt = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=TZ)
-    return int(dt.timestamp() * 1000)
-
-def normalize_date_for_compare(x) -> str:
-    if pd.isna(x) or x in ["", None]:
-        return ""
-    # 飞书 DateTime 常见返回毫秒时间戳
-    if isinstance(x, (int, float)) or str(x).isdigit():
-        try:
-            ts = int(float(x))
-            # 13位毫秒时间戳
-            if ts > 10**11:
-                return pd.to_datetime(ts, unit="ms").strftime("%Y-%m-%d")
-        except Exception:
-            pass
-    try:
-        return pd.to_datetime(x, errors="coerce").strftime("%Y-%m-%d")
-    except Exception:
-        return str(x).strip()
-
 def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     numeric_keys = [
         "impressions", "reads", "ctr", "avg_read_time", "likes", "comments",
@@ -242,12 +222,7 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     df[FIELDS["is_expandable"]] = df[FIELDS["is_expandable"]].apply(to_bool_yes)
     df[FIELDS["is_generated"]] = df[FIELDS["is_generated"]].apply(to_bool_yes)
     df[FIELDS["is_published"]] = df[FIELDS["is_published"]].apply(to_bool_yes)
-   
-    col = df[FIELDS["publish_time"]]
-    num = pd.to_numeric(col, errors="coerce")
-    dt_from_ms = pd.to_datetime(num, unit="ms", errors="coerce")
-    dt_from_text = pd.to_datetime(col, errors="coerce")
-    
+
     df[FIELDS["publish_time"]] = pd.to_datetime(df[FIELDS["publish_time"]], errors="coerce")
     df["_publish_hour"] = df[FIELDS["publish_time"]].dt.hour
     return df
@@ -378,7 +353,9 @@ def analyze_topic_system(df: pd.DataFrame) -> dict:
     }
 
 
-
+# =========================
+# 验证函数
+# =========================
 BANNED_ANGLE_WORDS = [
     "不是-而是", "为什么-却", "反转判断", "真正判断", "可能不是", "根本不是",
     "趋势判断", "关键矛盾", "岗位影响", "产业链变化", "制度/国家能力", "延展判断"
@@ -419,26 +396,20 @@ def is_valid_core_angle(core_angle: str) -> tuple[bool, str]:
     s = str(core_angle or "").strip()
     if not s:
         return False, "core_angle 为空"
-
     if len(s) < 12:
         return False, "core_angle 太短，不像完整判断句"
-
     for bad in BANNED_ANGLE_WORDS:
         if s == bad or bad in s:
             return False, f"core_angle 含模板词：{bad}"
-
-    # 至少像一句完整判断，而不是一个标签
     judgment_markers = ["真正", "本质", "关键", "不是", "而是", "正在", "会", "将", "意味着", "核心"]
     if not any(m in s for m in judgment_markers):
         return False, "core_angle 不像明确判断句"
-
     return True, ""
 
 
 def is_generic_angle(core_angle: str) -> tuple[bool, str]:
     s = str(core_angle or "").strip()
     hit_words = [w for w in GENERIC_WORDS if w in s]
-    # 命中空泛词且整体又很短，判为过空
     if hit_words and len(s) < 26:
         return True, f"core_angle 过泛，命中词：{','.join(hit_words)}"
     return False, ""
@@ -492,7 +463,6 @@ def validate_plan_card(
     if dup:
         return False, f"与本轮核心判断过近：{hit}"
 
-    # 同一主题最多 2 篇，且不能是同一壳
     same_theme = [x for x in theme_cards if x.get("theme_main") == theme_main]
     if len(same_theme) >= 2:
         return False, f"主题 {theme_main} 超过 2 篇"
@@ -506,9 +476,6 @@ def validate_plan_card(
             return False, f"同主题核心判断重复：{old_angle}"
 
     return True, ""
-
-
-
 
 
 # =========================
@@ -589,8 +556,6 @@ def _parse_json_result(content_text: str) -> dict:
 
 
 def llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 900) -> dict:
-    print("[DEBUG] llm_json version: 2026-04-20-timeout-fix")
-
     if not ZHIPU_API_KEY or not ZHIPU_API_KEY.strip():
         raise RuntimeError("未配置 ZHIPU_API_KEY，请检查 GitHub Secrets")
 
@@ -713,10 +678,11 @@ def make_weekly_topic_plan(analysis: dict) -> list[dict]:
         {"day": "周日", "theme_main": top[2], "theme_sub": "延展判断", "angle_hint": "从个人分层、组织分层或长期影响切"},
     ]
 
+
 def build_plan_prompt(topic_item: dict, analysis: dict, used_titles: list[str], used_angles: list[str]) -> str:
     return f"""
     你是今日头条科技评论作者的选题编辑，请为指定主题规划一条“可写成判断型文章”的选题卡。
-    
+
     要求：
     1. 只做选题规划，不写正文
     2. 必须给出新角度、新判断，避免与历史高频标题重复
@@ -730,19 +696,11 @@ def build_plan_prompt(topic_item: dict, analysis: dict, used_titles: list[str], 
     10. 避免与本轮已经规划过的核心判断重复：{json.dumps(used_angles, ensure_ascii=False)}
     11. 结合这些高分样本的写法，但不要复述样本：{json.dumps(analysis.get("reference_samples", [])[:2], ensure_ascii=False)}
     12. 只输出严格 JSON，不要加 markdown，不要加解释
-    
+
     本次主题：
     {json.dumps(topic_item, ensure_ascii=False)}
     本条优先角度：{topic_item.get("angle_hint", "")}
-    
-    输出要求补充说明：
-    - draft_title：给用户看的标题，必须具体、有矛盾点、能直接发
-    - core_angle：一句完整判断，说明这篇文章真正想证明什么，长度建议 18-40 字
-    - core_angle 不能是标题结构名，不能只是“不是-而是”
-    - 如果主题是“岗位/就业/组织变化”，尽量具体到哪类岗位、哪类组织层、哪种能力变化
-    - 如果主题是“AI芯片/算力/数据中心”，尽量具体到供电、上架、互联、散热、交付、利用率、生态等具体矛盾
-    - 如果主题是“美国AI情报体系”，尽量具体到国家能力、企业边界、数据调用权、军工关系、预算分配、情报流程等具体矛盾
-    
+
     请输出：
     {{
       "draft_title": "",
@@ -809,6 +767,7 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
 
     return cards
 
+
 def filter_existing_plans(cards: list[dict], history_df: pd.DataFrame) -> list[dict]:
     existing_dates = set(
         history_df[FIELDS["planned_publish_date"]].astype(str).str.strip().tolist()
@@ -822,7 +781,7 @@ def filter_existing_plans(cards: list[dict], history_df: pd.DataFrame) -> list[d
 
     new_cards = []
     for card in cards:
-        date_str = normalize_date_for_compare(card["planned_publish_date"])
+        date_str = card["planned_publish_date"]
         if date_str in existing_dates or date_str in existing_generated_dates:
             log(f"跳过已存在计划日期：{date_str}")
             continue
@@ -848,17 +807,15 @@ def write_plan_cards_to_bitable(cards: list[dict]):
             FIELDS["is_generated"]: False,
             FIELDS["batch_week"]: batch_week,
             FIELDS["plan_batch_week"]: batch_week,
-            FIELDS["planned_publish_date"]: card["planned_publish_date"],
+            FIELDS["planned_publish_date"]: card["planned_publish_date"],  # 直接使用文本日期，不再转为时间戳
             FIELDS["plan_status"]: "待生成",
             FIELDS["validation_status"]: "待生成",
             FIELDS["duplicate_with"]: "",
             FIELDS["review_status"]: "待生成",
-            FIELDS["publish_time"]: card["planned_publish_date"],
+            FIELDS["publish_time"]: "",
             FIELDS["is_published"]: False,
             FIELDS["generate_fail_reason"]: "",
         }
-        fields[FIELDS["planned_publish_date"]] = date_str_to_ms(card["planned_publish_date"])
-        fields[FIELDS["publish_time"]] = ""
         records.append(fields)
 
     batch_create_records(records)
