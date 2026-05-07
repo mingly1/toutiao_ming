@@ -719,6 +719,10 @@ def generate_one_note(topic_item: dict, analysis: dict) -> dict:
 
 def run_daily_generation():
     df = load_bitable_records()
+    print(">>> 实际列名:", list(df.columns))          # 👈 新增
+    sample = df.head(3).to_dict(orient="records")      # 👈 新增
+    print(">>> 前3条记录:", json.dumps(sample, ensure_ascii=False, default=str))  # 👈 新增
+
     df = clean_dataframe(df)
     scored_df = build_score(df.copy())
     analysis = analyze_topic_system(scored_df)
