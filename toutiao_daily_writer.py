@@ -133,8 +133,8 @@ def load_bitable_records() -> pd.DataFrame:
             break
         page_token = data.get("data", {}).get("page_token")
 
+    # 扁平化飞书文本字段（兼容多种类型）
     def _normalize_fs_val(val):
-        """飞书多维表格字段值扁平化：提取 [{'text': ...}] 中的 text"""
         if isinstance(val, list) and len(val) > 0 and isinstance(val[0], dict) and "text" in val[0]:
             return val[0]["text"]
         return val
@@ -190,6 +190,7 @@ def to_bool_yes(x) -> bool:
         return False
     return str(x).strip() in ["是", "yes", "YES", "true", "True", "1"]
 
+
 def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     numeric_keys = [
         "impressions", "reads", "ctr", "avg_read_time", "likes", "comments",
@@ -213,22 +214,19 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     for key in text_keys:
         df[FIELDS[key]] = df[FIELDS[key]].fillna("").astype(str).str.strip()
 
-    # ---------- 把 planned_publish_date 统一转成 "YYYY-MM-DD" ----------
+    # 标准化 planned_publish_date 为 yyyy-MM-dd
     def _normalize_plan_date(x):
         if pd.isna(x) or x in [None, "", "None", "nan"]:
             return ""
-        # 如果是纯数字，可能是毫秒时间戳
         if isinstance(x, (int, float)) or (isinstance(x, str) and x.isdigit()):
             try:
                 ts = int(float(x))
-                # 13位毫秒时间戳
                 if ts > 10**11:
                     dt = pd.to_datetime(ts, unit="ms")
                     if not pd.isna(dt):
                         return dt.strftime("%Y-%m-%d")
             except Exception:
                 pass
-        # 否则当做日期字符串处理
         try:
             dt = pd.to_datetime(str(x), errors="coerce")
             if not pd.isna(dt):
@@ -246,6 +244,7 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     df[FIELDS["publish_time"]] = pd.to_datetime(df[FIELDS["publish_time"]], errors="coerce")
     df["_publish_hour"] = df[FIELDS["publish_time"]].dt.hour
     return df
+
 
 # =========================
 # 评分与主题分析
@@ -619,16 +618,9 @@ def validate_one_note(note: dict, history_df: pd.DataFrame, record_id: str) -> d
 # =========================
 # 记录读写
 # =========================
-
 def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
     today_str = now_dt().strftime("%Y-%m-%d")
     target_date = pd.to_datetime(today_str).date()
-    print(f"[DEBUG] 今天日期: {today_str} (parsed: {target_date})")
-
-    # ✅ 只打印那 14 条有计划的记录
-    planned = df[df[FIELDS["plan_status"]] == "待生成"]
-    print(f"[DEBUG] 待生成记录的计划日期（前5条）: {planned[FIELDS['planned_publish_date']].head(5).tolist()}")
-    print(f"[DEBUG] 待生成记录的计划日期（全部）: {planned[FIELDS['planned_publish_date']].tolist()}")
 
     def _plan_date(x):
         try:
@@ -645,29 +637,30 @@ def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
 
     df["_plan_date"] = df[FIELDS["planned_publish_date"]].apply(_plan_date)
 
-    unique_dates = sorted(d for d in df["_plan_date"].unique() if pd.notna(d))
-    print(f"[DEBUG] 表格所有计划日期: {unique_dates}")
-
     candidates = df[
         (df["_plan_date"] == target_date) &
         (df[FIELDS["is_generated"]] == False) &
         (df[FIELDS["plan_status"]].astype(str).replace("", "待生成").isin(["待生成", "生成失败"]))
     ].copy()
 
-    print(f"[DEBUG] 同时满足日期+未生成+状态的记录数: {len(candidates)}")
-
     if candidates.empty:
-        print("[DEBUG] ❌ 没有待生成记录，返回 None")
         return None
 
     candidates["_sort_key"] = candidates[FIELDS["plan_status"]].apply(
         lambda x: 0 if str(x).strip() == "待生成" else 1
     )
     candidates = candidates.sort_values(["_sort_key", "_record_id"], ascending=[True, True])
-    chosen = candidates.iloc[0]
-    print(f"[DEBUG] ✅ 选中记录: date={chosen[FIELDS['planned_publish_date']]}, status={chosen[FIELDS['plan_status']]}, generated={chosen[FIELDS['is_generated']]}")
-    return chosen
-    
+    return candidates.iloc[0]
+
+
+def mark_generation_failed(record_id: str, reason: str):
+    update_record(record_id, {
+        FIELDS["plan_status"]: "生成失败",
+        FIELDS["validation_status"]: "生成失败",
+        FIELDS["generate_fail_reason"]: reason[:500],
+    })
+
+
 def write_generated_note(record_id: str, note: dict):
     fields = {
         FIELDS["title"]: note.get("title", ""),
@@ -680,18 +673,11 @@ def write_generated_note(record_id: str, note: dict):
         FIELDS["validation_status"]: note.get("validation_status", "通过"),
         FIELDS["duplicate_with"]: note.get("duplicate_with", ""),
         FIELDS["review_status"]: "待审",
-        # FIELDS["publish_time"]: note.get("planned_publish_date", ""),
         FIELDS["is_published"]: False,
         FIELDS["generate_fail_reason"]: "",
     }
     update_record(record_id, fields)
 
-def mark_generation_failed(record_id: str, reason: str):
-    update_record(record_id, {
-        FIELDS["plan_status"]: "生成失败",
-        FIELDS["validation_status"]: "生成失败",
-        FIELDS["generate_fail_reason"]: reason[:500],
-    })
 
 # =========================
 # 飞书推送
@@ -741,10 +727,6 @@ def generate_one_note(topic_item: dict, analysis: dict) -> dict:
 
 def run_daily_generation():
     df = load_bitable_records()
-    print(">>> 实际列名:", list(df.columns))          # 👈 新增
-    sample = df.head(3).to_dict(orient="records")      # 👈 新增
-    print(">>> 前3条记录:", json.dumps(sample, ensure_ascii=False, default=str))  # 👈 新增
-
     df = clean_dataframe(df)
     scored_df = build_score(df.copy())
     analysis = analyze_topic_system(scored_df)
@@ -780,61 +762,6 @@ def run_daily_generation():
     except Exception as e:
         mark_generation_failed(topic_item["record_id"], str(e))
         raise
-
-
-def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
-    today_str = now_dt().strftime("%Y-%m-%d")
-    target_date = pd.to_datetime(today_str).date()
-    print(f"[DEBUG] 今天日期: {today_str} (parsed: {target_date})")
-
-    # 打印计划日期列的前几个值
-    pdates = df[FIELDS["planned_publish_date"]].astype(str).head(10).tolist()
-    print(f"[DEBUG] planned_publish_date 示例: {pdates}")
-
-    # 直接解析成日期对象
-    def _plan_date(x):
-        try:
-            return pd.to_datetime(str(x), errors="coerce").date()
-        except Exception:
-            return None
-    df["_plan_date"] = df[FIELDS["planned_publish_date"]].apply(_plan_date)
-
-    # 输出表格中所有唯一的计划日期
-    unique_dates = sorted(d for d in df["_plan_date"].unique() if pd.notna(d))
-    print(f"[DEBUG] 表格所有计划日期: {unique_dates}")
-
-    # 检查日期匹配
-    mask_date = df["_plan_date"] == target_date
-    print(f"[DEBUG] 日期匹配记录数: {mask_date.sum()}")
-
-    # 检查 is_generated 状态
-    is_gen_counts = df[FIELDS["is_generated"]].value_counts().to_dict()
-    print(f"[DEBUG] is_generated 分布: {is_gen_counts}")
-    mask_gen = df[FIELDS["is_generated"]] == False
-    print(f"[DEBUG] is_generated==False 记录数: {mask_gen.sum()}")
-
-    # 检查 plan_status
-    statuses = df[FIELDS["plan_status"]].value_counts().to_dict()
-    print(f"[DEBUG] plan_status 分布: {statuses}")
-    mask_status = df[FIELDS["plan_status"]].astype(str).replace("", "待生成").isin(["待生成", "生成失败"])
-    print(f"[DEBUG] plan_status 符合条件的记录数: {mask_status.sum()}")
-
-    # 组合条件
-    candidates = df[mask_date & mask_gen & mask_status].copy()
-    print(f"[DEBUG] 同时满足日期+未生成+状态的记录数: {len(candidates)}")
-
-    if candidates.empty:
-        print("[DEBUG]  没有待生成记录，返回 None")
-        return None
-
-    # 排序
-    candidates["_sort_key"] = candidates[FIELDS["plan_status"]].apply(
-        lambda x: 0 if str(x).strip() == "待生成" else 1
-    )
-    candidates = candidates.sort_values(["_sort_key", "_record_id"], ascending=[True, True])
-    chosen = candidates.iloc[0]
-    print(f"[DEBUG]  选中记录: date={chosen[FIELDS['planned_publish_date']]}, status={chosen[FIELDS['plan_status']]}, generated={chosen[FIELDS['is_generated']]}")
-    return chosen
 
 
 if __name__ == "__main__":
