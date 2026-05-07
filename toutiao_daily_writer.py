@@ -658,7 +658,7 @@ def write_generated_note(record_id: str, note: dict):
         FIELDS["validation_status"]: note.get("validation_status", "通过"),
         FIELDS["duplicate_with"]: note.get("duplicate_with", ""),
         FIELDS["review_status"]: "待审",
-        FIELDS["publish_time"]: note.get("planned_publish_date", ""),
+        # FIELDS["publish_time"]: note.get("planned_publish_date", ""),
         FIELDS["is_published"]: False,
         FIELDS["generate_fail_reason"]: "",
     }
