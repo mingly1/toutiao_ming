@@ -623,20 +623,30 @@ def validate_one_note(note: dict, history_df: pd.DataFrame, record_id: str) -> d
 def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
     today_str = now_dt().strftime("%Y-%m-%d")
     target_date = pd.to_datetime(today_str).date()
+    print(f"[DEBUG] 今天日期: {today_str} (parsed: {target_date})")
 
-    # 把 planned_publish_date 安全地转成 date
+    # ✅ 只打印那 14 条有计划的记录
+    planned = df[df[FIELDS["plan_status"]] == "待生成"]
+    print(f"[DEBUG] 待生成记录的计划日期（前5条）: {planned[FIELDS['planned_publish_date']].head(5).tolist()}")
+    print(f"[DEBUG] 待生成记录的计划日期（全部）: {planned[FIELDS['planned_publish_date']].tolist()}")
+
     def _plan_date(x):
         try:
-            x_str = str(x)
+            x_str = str(x).strip()
+            if not x_str:
+                return None
             if x_str.isdigit() and len(x_str) >= 13:
                 ts = int(x_str)
                 if ts > 10**11:
-                    return pd.to_datetime(ts, unit="ms").date()            
-            return pd.to_datetime(str(x), errors="coerce").date()
+                    return pd.to_datetime(ts, unit="ms").date()
+            return pd.to_datetime(x_str, errors="coerce").date()
         except Exception:
             return None
 
     df["_plan_date"] = df[FIELDS["planned_publish_date"]].apply(_plan_date)
+
+    unique_dates = sorted(d for d in df["_plan_date"].unique() if pd.notna(d))
+    print(f"[DEBUG] 表格所有计划日期: {unique_dates}")
 
     candidates = df[
         (df["_plan_date"] == target_date) &
@@ -644,15 +654,20 @@ def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
         (df[FIELDS["plan_status"]].astype(str).replace("", "待生成").isin(["待生成", "生成失败"]))
     ].copy()
 
+    print(f"[DEBUG] 同时满足日期+未生成+状态的记录数: {len(candidates)}")
+
     if candidates.empty:
+        print("[DEBUG] ❌ 没有待生成记录，返回 None")
         return None
 
     candidates["_sort_key"] = candidates[FIELDS["plan_status"]].apply(
         lambda x: 0 if str(x).strip() == "待生成" else 1
     )
     candidates = candidates.sort_values(["_sort_key", "_record_id"], ascending=[True, True])
-    return candidates.iloc[0]
-
+    chosen = candidates.iloc[0]
+    print(f"[DEBUG] ✅ 选中记录: date={chosen[FIELDS['planned_publish_date']]}, status={chosen[FIELDS['plan_status']]}, generated={chosen[FIELDS['is_generated']]}")
+    return chosen
+    
 def write_generated_note(record_id: str, note: dict):
     fields = {
         FIELDS["title"]: note.get("title", ""),
