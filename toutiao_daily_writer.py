@@ -139,10 +139,10 @@ def load_bitable_records() -> pd.DataFrame:
             return val[0]["text"]
         return val
 
-    
     rows = []
     for item in items:
-        fields = item.get("fields", {})
+        raw_fields = item.get("fields", {})
+        fields = {k: _normalize_fs_val(v) for k, v in raw_fields.items()}
         row = {"_record_id": item.get("record_id")}
         row.update(fields)
         rows.append(row)
