@@ -183,7 +183,6 @@ def to_bool_yes(x) -> bool:
         return False
     return str(x).strip() in ["是", "yes", "YES", "true", "True", "1"]
 
-
 def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     numeric_keys = [
         "impressions", "reads", "ctr", "avg_read_time", "likes", "comments",
@@ -207,13 +206,15 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     for key in text_keys:
         df[FIELDS[key]] = df[FIELDS[key]].fillna("").astype(str).str.strip()
 
+    # ---------- 把 planned_publish_date 统一转成 "YYYY-MM-DD" ----------
     def _normalize_plan_date(x):
         if pd.isna(x) or x in [None, "", "None", "nan"]:
-
+            return ""
+        # 如果是纯数字，可能是毫秒时间戳
         if isinstance(x, (int, float)) or (isinstance(x, str) and x.isdigit()):
             try:
                 ts = int(float(x))
-           
+                # 13位毫秒时间戳
                 if ts > 10**11:
                     dt = pd.to_datetime(ts, unit="ms")
                     if not pd.isna(dt):
