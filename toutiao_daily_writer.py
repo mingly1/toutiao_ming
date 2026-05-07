@@ -207,6 +207,30 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     for key in text_keys:
         df[FIELDS[key]] = df[FIELDS[key]].fillna("").astype(str).str.strip()
 
+    def _normalize_plan_date(x):
+        if pd.isna(x) or x in [None, "", "None", "nan"]:
+
+        if isinstance(x, (int, float)) or (isinstance(x, str) and x.isdigit()):
+            try:
+                ts = int(float(x))
+           
+                if ts > 10**11:
+                    dt = pd.to_datetime(ts, unit="ms")
+                    if not pd.isna(dt):
+                        return dt.strftime("%Y-%m-%d")
+            except Exception:
+                pass
+        # 否则当做日期字符串处理
+        try:
+            dt = pd.to_datetime(str(x), errors="coerce")
+            if not pd.isna(dt):
+                return dt.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+        return str(x).strip()
+
+    df[FIELDS["planned_publish_date"]] = df[FIELDS["planned_publish_date"]].apply(_normalize_plan_date)
+
     df[FIELDS["is_expandable"]] = df[FIELDS["is_expandable"]].apply(to_bool_yes)
     df[FIELDS["is_generated"]] = df[FIELDS["is_generated"]].apply(to_bool_yes)
     df[FIELDS["is_published"]] = df[FIELDS["is_published"]].apply(to_bool_yes)
@@ -214,7 +238,6 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     df[FIELDS["publish_time"]] = pd.to_datetime(df[FIELDS["publish_time"]], errors="coerce")
     df["_publish_hour"] = df[FIELDS["publish_time"]].dt.hour
     return df
-
 
 # =========================
 # 评分与主题分析
