@@ -612,10 +612,22 @@ def validate_one_note(note: dict, history_df: pd.DataFrame, record_id: str) -> d
 # =========================
 # 记录读写
 # =========================
+
 def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
     today_str = now_dt().strftime("%Y-%m-%d")
+    target_date = pd.to_datetime(today_str).date()
+
+    # 把 planned_publish_date 安全地转成 date
+    def _plan_date(x):
+        try:
+            return pd.to_datetime(str(x), errors="coerce").date()
+        except Exception:
+            return None
+
+    df["_plan_date"] = df[FIELDS["planned_publish_date"]].apply(_plan_date)
+
     candidates = df[
-        (df[FIELDS["planned_publish_date"]].astype(str).str.strip() == today_str) &
+        (df["_plan_date"] == target_date) &
         (df[FIELDS["is_generated"]] == False) &
         (df[FIELDS["plan_status"]].astype(str).replace("", "待生成").isin(["待生成", "生成失败"]))
     ].copy()
@@ -628,15 +640,6 @@ def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
     )
     candidates = candidates.sort_values(["_sort_key", "_record_id"], ascending=[True, True])
     return candidates.iloc[0]
-
-
-def mark_generation_failed(record_id: str, reason: str):
-    update_record(record_id, {
-        FIELDS["plan_status"]: "生成失败",
-        FIELDS["validation_status"]: "生成失败",
-        FIELDS["generate_fail_reason"]: reason[:500],
-    })
-
 
 def write_generated_note(record_id: str, note: dict):
     fields = {
