@@ -664,6 +664,12 @@ def write_generated_note(record_id: str, note: dict):
     }
     update_record(record_id, fields)
 
+def mark_generation_failed(record_id: str, reason: str):
+    update_record(record_id, {
+        FIELDS["plan_status"]: "生成失败",
+        FIELDS["validation_status"]: "生成失败",
+        FIELDS["generate_fail_reason"]: reason[:500],
+    })
 
 # =========================
 # 飞书推送
@@ -748,6 +754,61 @@ def run_daily_generation():
     except Exception as e:
         mark_generation_failed(topic_item["record_id"], str(e))
         raise
+
+
+def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
+    today_str = now_dt().strftime("%Y-%m-%d")
+    target_date = pd.to_datetime(today_str).date()
+    print(f"[DEBUG] 今天日期: {today_str} (parsed: {target_date})")
+
+    # 打印计划日期列的前几个值
+    pdates = df[FIELDS["planned_publish_date"]].astype(str).head(10).tolist()
+    print(f"[DEBUG] planned_publish_date 示例: {pdates}")
+
+    # 直接解析成日期对象
+    def _plan_date(x):
+        try:
+            return pd.to_datetime(str(x), errors="coerce").date()
+        except Exception:
+            return None
+    df["_plan_date"] = df[FIELDS["planned_publish_date"]].apply(_plan_date)
+
+    # 输出表格中所有唯一的计划日期
+    unique_dates = sorted(d for d in df["_plan_date"].unique() if pd.notna(d))
+    print(f"[DEBUG] 表格所有计划日期: {unique_dates}")
+
+    # 检查日期匹配
+    mask_date = df["_plan_date"] == target_date
+    print(f"[DEBUG] 日期匹配记录数: {mask_date.sum()}")
+
+    # 检查 is_generated 状态
+    is_gen_counts = df[FIELDS["is_generated"]].value_counts().to_dict()
+    print(f"[DEBUG] is_generated 分布: {is_gen_counts}")
+    mask_gen = df[FIELDS["is_generated"]] == False
+    print(f"[DEBUG] is_generated==False 记录数: {mask_gen.sum()}")
+
+    # 检查 plan_status
+    statuses = df[FIELDS["plan_status"]].value_counts().to_dict()
+    print(f"[DEBUG] plan_status 分布: {statuses}")
+    mask_status = df[FIELDS["plan_status"]].astype(str).replace("", "待生成").isin(["待生成", "生成失败"])
+    print(f"[DEBUG] plan_status 符合条件的记录数: {mask_status.sum()}")
+
+    # 组合条件
+    candidates = df[mask_date & mask_gen & mask_status].copy()
+    print(f"[DEBUG] 同时满足日期+未生成+状态的记录数: {len(candidates)}")
+
+    if candidates.empty:
+        print("[DEBUG]  没有待生成记录，返回 None")
+        return None
+
+    # 排序
+    candidates["_sort_key"] = candidates[FIELDS["plan_status"]].apply(
+        lambda x: 0 if str(x).strip() == "待生成" else 1
+    )
+    candidates = candidates.sort_values(["_sort_key", "_record_id"], ascending=[True, True])
+    chosen = candidates.iloc[0]
+    print(f"[DEBUG]  选中记录: date={chosen[FIELDS['planned_publish_date']]}, status={chosen[FIELDS['plan_status']]}, generated={chosen[FIELDS['is_generated']]}")
+    return chosen
 
 
 if __name__ == "__main__":
