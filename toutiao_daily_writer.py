@@ -133,6 +133,13 @@ def load_bitable_records() -> pd.DataFrame:
             break
         page_token = data.get("data", {}).get("page_token")
 
+    def _normalize_fs_val(val):
+        """飞书多维表格字段值扁平化：提取 [{'text': ...}] 中的 text"""
+        if isinstance(val, list) and len(val) > 0 and isinstance(val[0], dict) and "text" in val[0]:
+            return val[0]["text"]
+        return val
+
+    
     rows = []
     for item in items:
         fields = item.get("fields", {})
