@@ -620,6 +620,11 @@ def find_today_plan(df: pd.DataFrame) -> pd.Series | None:
     # 把 planned_publish_date 安全地转成 date
     def _plan_date(x):
         try:
+            x_str = str(x)
+            if x_str.isdigit() and len(x_str) >= 13:
+                ts = int(x_str)
+                if ts > 10**11:
+                    return pd.to_datetime(ts, unit="ms").date()            
             return pd.to_datetime(str(x), errors="coerce").date()
         except Exception:
             return None
