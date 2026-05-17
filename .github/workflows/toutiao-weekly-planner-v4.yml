@@ -10,11 +10,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
       - name: Install deps
         run: pip install -r requirements.txt
+
+      - name: Debug weekly planner file
+        run: |
+          pwd
+          ls -l
+          echo "===== planner path ====="
+          python - <<'PY'
+          import os
+          print(os.path.abspath("toutiao_weekly_planner_v4.py"))
+          PY
+          echo "===== planner head ====="
+          sed -n '1,80p' toutiao_weekly_planner_v4.py
+
       - name: Run weekly planner v4
         env:
           ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
