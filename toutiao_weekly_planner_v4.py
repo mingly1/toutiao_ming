@@ -575,6 +575,27 @@ def push_plan_summary_to_feishu(cards: list[dict]):
         lines.append(f"   核心：{card['core_angle']}")
     base.push_to_feishu("\n".join(lines))
 
+def filter_existing_plans(cards: list[dict], history_df: pd.DataFrame) -> list[dict]:
+    history_df = history_df.copy()
+
+    # 只保留“已发布”的日期，避免重复占位
+    published_dates = set(
+        history_df.loc[
+            history_df[base.FIELDS["is_published"]] == True,
+            base.FIELDS["planned_publish_date"]
+        ].astype(str).str.strip().tolist()
+    )
+
+    # 未发布的旧计划，允许重做
+    new_cards = []
+    for card in cards:
+        date_str = str(card["planned_publish_date"]).strip()
+        if date_str in published_dates:
+            base.log(f"跳过已发布日期：{date_str}")
+            continue
+        new_cards.append(card)
+
+    return new_cards
 
 def run_weekly_planner() -> list[dict]:
     df = base.load_bitable_records()
