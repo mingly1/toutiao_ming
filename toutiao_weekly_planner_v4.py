@@ -6,6 +6,13 @@ from typing import Any, List, Tuple
 import toutiao_weekly_planner as base
 import toutiao_research_config as cfg
 
+import os
+import difflib
+
+print("### LOADED WEEKLY PLANNER V4 PATCH ###")
+print("### FILE:", __file__)
+print("### CWD:", os.getcwd())
+
 # 在 v4 基础上修复两个问题：
 # 1) 飞书富文本字段被字符串化后，theme_main/theme_sub 变成 "[{'text': ...}]" 这类脏值
 # 2) 研究卡校验过严，导致核心判断 / research_question 连续失败直接终止流程
