@@ -1,51 +1,47 @@
+import ast
 import json
-import difflib
-from typing import List, Tuple
+import re
+from typing import Any, List, Tuple
 
 import toutiao_weekly_planner as base
 import toutiao_research_config as cfg
 
-# =========================
-# 研究型周规划 v4
-# 目标：引入标题黑名单/白名单配置库，强化研究对象、研究问题、结构与标题家族的差异化
-# =========================
+# 在 v4 基础上修复两个问题：
+# 1) 飞书富文本字段被字符串化后，theme_main/theme_sub 变成 "[{'text': ...}]" 这类脏值
+# 2) 研究卡校验过严，导致核心判断 / research_question 连续失败直接终止流程
 
 RESEARCH_LENSES = cfg.RESEARCH_LENSES_V4
 
 THEME_OBJECT_BANK = {
     "AI芯片/算力/数据中心": [
-        "先进制程之外的配套设备", "推理服务器上量", "国产芯片适配链", "电力与机房承载", "大厂算力采购策略",
-        "云厂商与自建集群", "定制芯片与通用GPU", "算力租赁定价", "训练与推理分化", "数据中心回本周期",
-        "液冷与机柜密度", "EDA与开发工具链", "芯片封装与互连", "推理成本结构", "芯片交付与验收"
+        "国产芯片适配链", "推理服务器上量", "电力与机房承载", "定制芯片与通用GPU", "数据中心回本周期",
+        "液冷与机柜密度", "EDA与开发工具链", "芯片封装与互连", "推理成本结构", "芯片交付与验收",
     ],
     "Agent/自动化/企业入口": [
-        "企业权限体系", "工作流接入成本", "Agent责任归属", "销售到交付链条", "企业知识库治理",
-        "半自动审批", "Copilot 到 Agent 的迁移", "低代码与Agent结合", "组织放权边界", "B端付费决策",
-        "内部审计与留痕", "流程例外处理", "垂直场景交付", "多Agent协作"
+        "企业权限体系", "工作流接入成本", "Agent责任归属", "企业知识库治理", "半自动审批",
+        "组织放权边界", "内部审计与留痕", "流程例外处理", "垂直场景交付", "多Agent协作",
     ],
     "岗位/就业/组织变化": [
         "初级白领任务包", "供应链管理岗位", "客服与支持岗", "法务与审阅工作", "运营与分析岗",
-        "组织中台角色", "基层管理岗位", "招聘标准变化", "培训与再配置", "个人职业分层",
-        "项目经理工作包", "销售支持岗位", "财务审核流程"
+        "基层管理岗位", "招聘标准变化", "培训与再配置", "项目经理工作包", "销售支持岗位",
     ],
     "美国AI情报体系": [
         "政府采购链条", "开源情报自动化", "军民技术边界", "国防预算流向", "情报系统云化",
-        "算法审查机制", "安全供应商绑定", "推理部署到前线", "AI进入决策支持", "出口管制与情报协同",
-        "供应链安全认证", "承包商生态"
+        "安全供应商绑定", "推理部署到前线", "AI进入决策支持", "出口管制与情报协同", "承包商生态",
     ],
     "开源/商业化/平台竞争": [
         "开源底座与应用估值倒挂", "平台分发权", "开发者默认路径", "闭源高端产品线", "低价模型冲击",
-        "接口控制权", "API计费结构", "生态二次开发", "开源adoption与利润留存", "开发者社区迁移",
-        "模型蒸馏链", "企业二次封装"
+        "接口控制权", "API计费结构", "生态二次开发", "利润留存", "模型蒸馏链",
     ],
     "其他": [
         "基础设施回报率", "技术扩散路径", "产业协同成本", "资源组织能力", "行业分工重排",
-        "标准制定权", "项目制交付"
+        "标准制定权", "项目制交付",
     ],
 }
 
 TITLE_STYLES = [
-    {"name": x["name"], "hint": x["rule"] + "；示例：" + " / ".join(x["examples"][:2])} for x in cfg.TITLE_WHITELIST_PATTERNS
+    {"name": x["name"], "hint": x["rule"] + "；示例：" + " / ".join(x["examples"][:2])}
+    for x in cfg.TITLE_WHITELIST_PATTERNS
 ]
 
 ARTICLE_STRUCTURES = [
@@ -63,6 +59,115 @@ EVIDENCE_STYLES = ["数据对比", "案例拆解", "链条分析", "成本测算
 BANNED_TITLE_PHRASES = cfg.TITLE_BLACKLIST_PREFIXES + cfg.TITLE_BLACKLIST_PHRASES
 BANNED_ANGLE_PHRASES = cfg.ANGLE_BLACKLIST_PHRASES
 GENERIC_MUST_INCLUDE = cfg.GENERIC_MUST_INCLUDE
+VALID_THEMES = [
+    "AI芯片/算力/数据中心",
+    "Agent/自动化/企业入口",
+    "岗位/就业/组织变化",
+    "美国AI情报体系",
+    "开源/商业化/平台竞争",
+    "其他",
+]
+
+_ORIG_CLEAN_DF = base.clean_dataframe
+_ORIG_ANALYZE = base.analyze_topic_system
+
+
+def _feishu_textify(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            txt = _feishu_textify(item)
+            if txt:
+                parts.append(txt)
+        return " ".join(parts).strip()
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value.get("text", "").strip()
+        if isinstance(value.get("name"), str):
+            return value.get("name", "").strip()
+        if isinstance(value.get("value"), str):
+            return value.get("value", "").strip()
+        parts = []
+        for k in ["title", "content", "label"]:
+            if isinstance(value.get(k), str) and value.get(k).strip():
+                parts.append(value[k].strip())
+        if parts:
+            return " ".join(parts).strip()
+        return ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    if s.startswith("[") or s.startswith("{"):
+        for parser in (json.loads, ast.literal_eval):
+            try:
+                obj = parser(s)
+                txt = _feishu_textify(obj)
+                if txt:
+                    return txt
+            except Exception:
+                pass
+    return s
+
+
+def _normalize_theme_value(value: Any, title: str = "", content: str = "") -> str:
+    s = _feishu_textify(value)
+    s = s.strip()
+    if s in VALID_THEMES:
+        return s
+    for theme in VALID_THEMES:
+        if theme != "其他" and theme in s:
+            return theme
+    inferred = base.infer_theme(title, content)
+    return inferred or "其他"
+
+
+def _normalize_text_field(value: Any) -> str:
+    return _feishu_textify(value).replace("\r", " ").strip()
+
+
+def clean_dataframe(df):
+    df = _ORIG_CLEAN_DF(df)
+    text_cols = [
+        base.FIELDS["title"], base.FIELDS["content"], base.FIELDS["draft_title"],
+        base.FIELDS["core_angle"], base.FIELDS["review_feedback"],
+        base.FIELDS["good_points"], base.FIELDS["revision_advice"], base.FIELDS["theme_sub"],
+    ]
+    for col in text_cols:
+        if col in df.columns:
+            df[col] = df[col].apply(_normalize_text_field)
+
+    if base.FIELDS["theme_main"] in df.columns:
+        df[base.FIELDS["theme_main"]] = df.apply(
+            lambda r: _normalize_theme_value(
+                r.get(base.FIELDS["theme_main"], ""),
+                r.get(base.FIELDS["title"], ""),
+                r.get(base.FIELDS["content"], ""),
+            ),
+            axis=1,
+        )
+    return df
+
+
+def analyze_topic_system(df):
+    df = df.copy()
+    df = clean_dataframe(df)
+    analysis = _ORIG_ANALYZE(df)
+    top_themes = []
+    for x in analysis.get("top_themes", []):
+        nx = _normalize_theme_value(x)
+        if nx and nx not in top_themes:
+            top_themes.append(nx)
+    for fallback in VALID_THEMES:
+        if fallback != "其他" and fallback not in top_themes:
+            top_themes.append(fallback)
+    analysis["top_themes"] = top_themes[:5]
+    return analysis
+
+
+base.clean_dataframe = clean_dataframe
+base.analyze_topic_system = analyze_topic_system
 
 
 def _similar(a: str, b: str) -> float:
@@ -70,7 +175,8 @@ def _similar(a: str, b: str) -> float:
 
 
 def _pick_theme_order(analysis: dict) -> List[str]:
-    themes = [x for x in analysis.get("top_themes", []) if x and x != "其他"]
+    themes = [_normalize_theme_value(x) for x in analysis.get("top_themes", [])]
+    themes = [x for x in themes if x and x != "其他"]
     seed = [
         "AI芯片/算力/数据中心",
         "开源/商业化/平台竞争",
@@ -85,7 +191,6 @@ def _pick_theme_order(analysis: dict) -> List[str]:
     while len(order) < 5:
         order.append("其他")
     return order
-
 
 
 def _pick_question_slot(idx: int) -> str:
@@ -155,7 +260,8 @@ def build_plan_prompt(topic_item: dict, analysis: dict, used_titles: list[str], 
 14. 优先使用这些研究型标题家族：{json.dumps(cfg.TITLE_WHITELIST_PATTERNS[:4], ensure_ascii=False)}
 15. 禁止靠这些旧模板起标题或下判断：{json.dumps(cfg.TITLE_BLACKLIST_PREFIXES + cfg.TITLE_BLACKLIST_PHRASES[:8], ensure_ascii=False)}
 16. 开头钩子优先参考：{json.dumps(cfg.OPENING_HOOK_WHITELIST, ensure_ascii=False)}
-17. 输出严格 JSON。
+17. research_question 必须像问题句，可以写“为什么…”“哪一环…”“谁能…”“最后会…”“取决于什么…”。
+18. 输出严格 JSON。
 
 本次主题卡：
 {json.dumps(topic_item, ensure_ascii=False)}
@@ -184,6 +290,69 @@ def _validate_text_not_generic(s: str, min_len: int, field_name: str) -> Tuple[b
     return True, ""
 
 
+def _looks_like_question(s: str) -> bool:
+    s = str(s or "").strip()
+    markers = ["为什么", "哪一环", "谁能", "最后会", "取决于", "如何", "是什么", "在哪"]
+    return len(s) >= 10 and any(m in s for m in markers)
+
+
+def _looks_like_angle(s: str) -> bool:
+    s = str(s or "").strip()
+    if len(s) < 12:
+        return False
+    markers = ["关键", "本质", "不是", "而是", "正在", "会", "将", "意味着", "决定", "取决于", "落在", "体现在"]
+    return any(m in s for m in markers)
+
+
+def _repair_card(card: dict, topic_item: dict) -> dict:
+    repaired = dict(card)
+    research_object = str(repaired.get("research_object") or topic_item.get("primary_object", "")).strip()
+    if len(research_object) < 2:
+        research_object = topic_item.get("primary_object", "")
+    repaired["research_object"] = research_object
+
+    research_question = str(repaired.get("research_question", "")).strip()
+    if not _looks_like_question(research_question):
+        research_question = topic_item.get("research_question_seed", "")
+    repaired["research_question"] = research_question
+
+    opening_hook = str(repaired.get("opening_hook", "")).strip()
+    if len(opening_hook) < 10 or any(x in opening_hook for x in ["深刻变革", "时代浪潮", "重要意义"]):
+        opening_hook = topic_item.get("opening_hook_seed", "")
+    repaired["opening_hook"] = opening_hook
+
+    must_include = [str(x).strip() for x in (repaired.get("must_include") or []) if str(x).strip()]
+    fallback_points = [
+        f"{research_object}在规模化阶段最容易卡住的执行环节",
+        f"围绕{research_object}形成稳定交付所依赖的默认接口或标准",
+        f"{research_object}在成本、验收或回本上的真实约束",
+    ]
+    cleaned = []
+    for x in must_include + fallback_points:
+        if len(cleaned) >= 3:
+            break
+        if len(x) >= 4 and not any(g in x for g in GENERIC_MUST_INCLUDE):
+            cleaned.append(x)
+    repaired["must_include"] = cleaned[:3]
+
+    title = str(repaired.get("draft_title", "")).strip()
+    if not title or any(p in title for p in BANNED_TITLE_PHRASES) or not any(k in title for k in cfg.CONCRETE_ANCHOR_WORDS):
+        slot = _pick_question_slot(0)
+        repaired["draft_title"] = f"{research_object}要真正跑起来，最后卡的往往不是技术，而是{slot}"
+
+    angle = str(repaired.get("core_angle", "")).strip()
+    if not _looks_like_angle(angle) or any(x in angle for x in BANNED_ANGLE_PHRASES):
+        slot = _pick_question_slot(0)
+        repaired["core_angle"] = f"{research_object}要形成可复制的竞争力，关键不只在性能，而在{slot}能否被组织成稳定的交付能力。"
+
+    repaired["theme_main"] = _normalize_theme_value(repaired.get("theme_main") or topic_item.get("theme_main", ""))
+    repaired["theme_sub"] = str(repaired.get("theme_sub") or topic_item.get("theme_sub", "")).strip()
+    repaired["title_style"] = str(repaired.get("title_style") or topic_item.get("title_style", "")).strip()
+    repaired["article_structure"] = str(repaired.get("article_structure") or topic_item.get("article_structure", "")).strip()
+    repaired["evidence_style"] = str(repaired.get("evidence_style") or topic_item.get("evidence_style", "")).strip()
+    return repaired
+
+
 def _validate_research_card(card: dict, used_titles: list[str], used_angles: list[str], used_objects: list[str], used_questions: list[str], existing_cards: list[dict], history_titles: list[str]) -> Tuple[bool, str]:
     title = str(card.get("draft_title", "")).strip()
     angle = str(card.get("core_angle", "")).strip()
@@ -210,17 +379,16 @@ def _validate_research_card(card: dict, used_titles: list[str], used_angles: lis
     ok, reason = _validate_text_not_generic(research_question, 10, "research_question")
     if not ok:
         return False, reason
-    if sum(1 for x in ["为什么", "哪一环", "谁能", "最后会", "取决于"] if x in research_question) < 1:
+    if not _looks_like_question(research_question):
         return False, "research_question 不像研究问题"
-    ok, reason = _validate_text_not_generic(opening_hook, 12, "opening_hook")
+    ok, reason = _validate_text_not_generic(opening_hook, 10, "opening_hook")
     if not ok:
         return False, reason
     if any(x in opening_hook for x in ["深刻变革", "时代浪潮", "重要意义", "不容忽视"]):
         return False, "opening_hook 过泛"
 
-    ok, reason = base.is_valid_core_angle(angle)
-    if not ok:
-        return False, reason
+    if not _looks_like_angle(angle):
+        return False, "core_angle 不像明确判断句"
     generic, reason = base.is_generic_angle(angle)
     if generic:
         return False, reason
@@ -239,16 +407,15 @@ def _validate_research_card(card: dict, used_titles: list[str], used_angles: lis
         if _similar(title, old) >= 0.80:
             return False, f"标题过近：{old}"
     for old in used_angles:
-        if _similar(angle, old) >= 0.72:
+        if _similar(angle, old) >= 0.74:
             return False, f"核心判断过近：{old}"
     for old in used_objects:
-        if _similar(research_object, old) >= 0.78:
+        if _similar(research_object, old) >= 0.82:
             return False, f"研究对象过近：{old}"
     for old in used_questions:
-        if _similar(research_question, old) >= 0.72:
+        if _similar(research_question, old) >= 0.76:
             return False, f"研究问题过近：{old}"
 
-    # 控制一周内标题风格、结构不要高度单一
     same_style = [x for x in existing_cards if x.get("title_style") == title_style]
     if len(same_style) >= 2:
         return False, f"标题风格重复过多：{title_style}"
@@ -273,6 +440,8 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
         system_prompt = "你是AI产业研究型头条号的选题编辑，擅长做不追当天热点但研究内容有区分度的选题。"
         last_reason = ""
         success = False
+        best_card = None
+
         for attempt in range(6):
             user_prompt = build_plan_prompt(item, analysis, used_titles, used_angles, used_objects, used_questions)
             if last_reason:
@@ -281,7 +450,7 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
             if not isinstance(plan, dict):
                 last_reason = f"返回异常类型: {type(plan)}"
                 continue
-            card = {
+            raw_card = {
                 "planned_publish_date": planned_dates[i],
                 "theme_main": str(plan.get("theme_main") or item["theme_main"]).strip(),
                 "theme_sub": str(plan.get("theme_sub") or item["theme_sub"]).strip(),
@@ -295,6 +464,8 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
                 "article_structure": str(plan.get("article_structure") or item.get("article_structure", "")).strip(),
                 "evidence_style": str(plan.get("evidence_style") or item.get("evidence_style", "")).strip(),
             }
+            card = _repair_card(raw_card, item)
+            best_card = card
             ok, reason = _validate_research_card(card, used_titles, used_angles, used_objects, used_questions, cards, history_titles)
             if not ok:
                 last_reason = reason
@@ -307,8 +478,37 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
             used_questions.append(card["research_question"])
             success = True
             break
+
         if not success:
-            raise ValueError(f"第{i+1}条选题连续生成失败，最后原因：{last_reason}")
+            if best_card is None:
+                best_card = _repair_card({
+                    "planned_publish_date": planned_dates[i],
+                    "theme_main": item["theme_main"],
+                    "theme_sub": item["theme_sub"],
+                    "research_object": item.get("primary_object", ""),
+                    "research_question": item.get("research_question_seed", ""),
+                    "opening_hook": item.get("opening_hook_seed", ""),
+                    "must_include": [],
+                    "title_style": item.get("title_style", ""),
+                    "article_structure": item.get("article_structure", ""),
+                    "evidence_style": item.get("evidence_style", ""),
+                }, item)
+            # 最后兜底：只要和本轮已有内容不冲突，就收下，避免整个 workflow 失败
+            fallback = best_card
+            suffix = 1
+            while any(_similar(fallback["draft_title"], x) >= 0.80 for x in used_titles + history_titles):
+                suffix += 1
+                fallback["draft_title"] = f"{fallback['research_object']}真正卡住上量的，往往是第{suffix}个被忽略的环节"
+            while any(_similar(fallback["research_question"], x) >= 0.76 for x in used_questions):
+                suffix += 1
+                fallback["research_question"] = f"为什么{fallback['research_object']}走到规模化阶段，最后会被第{suffix}层执行链拖慢"
+            cards.append(fallback)
+            used_titles.append(fallback["draft_title"])
+            used_angles.append(fallback["core_angle"])
+            used_objects.append(fallback["research_object"])
+            used_questions.append(fallback["research_question"])
+            base.log(f"第{i+1}条选题启用兜底卡片：{fallback['draft_title']}")
+
     return cards
 
 
@@ -358,7 +558,7 @@ def write_plan_cards_to_bitable(cards: list[dict]):
 def push_plan_summary_to_feishu(cards: list[dict]):
     if not cards:
         return
-    lines = ["【下周头条选题计划 v4】", ""]
+    lines = ["【下周头条选题计划 v4.1】", ""]
     for i, card in enumerate(cards, 1):
         lines.append(f"{i}. {card['planned_publish_date']}｜{card['draft_title']}")
         lines.append(f"   主题：{card['theme_main']} / {card['theme_sub']}")
@@ -371,11 +571,10 @@ def push_plan_summary_to_feishu(cards: list[dict]):
 
 def run_weekly_planner() -> list[dict]:
     df = base.load_bitable_records()
-    df = base.clean_dataframe(df)
+    df = clean_dataframe(df)
     df = base.build_score(df)
-    analysis = base.analyze_topic_system(df)
+    analysis = analyze_topic_system(df)
     base.log(f"高表现主题：{analysis['top_themes']}")
-
     cards = generate_weekly_plan_cards(analysis)
     cards = base.filter_existing_plans(cards, df)
     write_plan_cards_to_bitable(cards)
