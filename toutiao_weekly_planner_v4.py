@@ -3,46 +3,93 @@ import json
 import re
 from typing import Any, List, Tuple
 import pandas as pd
+import difflib
+import os
 import toutiao_weekly_planner as base
 import toutiao_research_config as cfg
-
-import os
-import difflib
 
 print("### LOADED WEEKLY PLANNER V4 PATCH ###")
 print("### FILE:", __file__)
 print("### CWD:", os.getcwd())
 
-# 在 v4 基础上修复两个问题：
+# 在 v4 基础上修复几个问题：
 # 1) 飞书富文本字段被字符串化后，theme_main/theme_sub 变成 "[{'text': ...}]" 这类脏值
 # 2) 研究卡校验过严，导致核心判断 / research_question 连续失败直接终止流程
+# 3) filter_existing_plans 没生效，仍沿用 base 的旧逻辑
+# 4) write_plan_cards_to_bitable 里误用 FIELDS 而不是 base.FIELDS
+# 5) _repair_card 固定使用 _pick_question_slot(0)，导致兜底卡高度重复
 
 RESEARCH_LENSES = cfg.RESEARCH_LENSES_V4
 
 THEME_OBJECT_BANK = {
     "AI芯片/算力/数据中心": [
-        "国产芯片适配链", "推理服务器上量", "电力与机房承载", "定制芯片与通用GPU", "数据中心回本周期",
-        "液冷与机柜密度", "EDA与开发工具链", "芯片封装与互连", "推理成本结构", "芯片交付与验收",
+        "国产芯片适配链",
+        "推理服务器上量",
+        "电力与机房承载",
+        "定制芯片与通用GPU",
+        "数据中心回本周期",
+        "液冷与机柜密度",
+        "EDA与开发工具链",
+        "芯片封装与互连",
+        "推理成本结构",
+        "芯片交付与验收",
     ],
     "Agent/自动化/企业入口": [
-        "企业权限体系", "工作流接入成本", "Agent责任归属", "企业知识库治理", "半自动审批",
-        "组织放权边界", "内部审计与留痕", "流程例外处理", "垂直场景交付", "多Agent协作",
+        "企业权限体系",
+        "工作流接入成本",
+        "Agent责任归属",
+        "企业知识库治理",
+        "半自动审批",
+        "组织放权边界",
+        "内部审计与留痕",
+        "流程例外处理",
+        "垂直场景交付",
+        "多Agent协作",
     ],
     "岗位/就业/组织变化": [
-        "初级白领任务包", "供应链管理岗位", "客服与支持岗", "法务与审阅工作", "运营与分析岗",
-        "基层管理岗位", "招聘标准变化", "培训与再配置", "项目经理工作包", "销售支持岗位",
+        "初级白领任务包",
+        "供应链管理岗位",
+        "客服与支持岗",
+        "法务与审阅工作",
+        "运营与分析岗",
+        "基层管理岗位",
+        "招聘标准变化",
+        "培训与再配置",
+        "项目经理工作包",
+        "销售支持岗位",
     ],
     "美国AI情报体系": [
-        "政府采购链条", "开源情报自动化", "军民技术边界", "国防预算流向", "情报系统云化",
-        "安全供应商绑定", "推理部署到前线", "AI进入决策支持", "出口管制与情报协同", "承包商生态",
+        "政府采购链条",
+        "开源情报自动化",
+        "军民技术边界",
+        "国防预算流向",
+        "情报系统云化",
+        "安全供应商绑定",
+        "推理部署到前线",
+        "AI进入决策支持",
+        "出口管制与情报协同",
+        "承包商生态",
     ],
     "开源/商业化/平台竞争": [
-        "开源底座与应用估值倒挂", "平台分发权", "开发者默认路径", "闭源高端产品线", "低价模型冲击",
-        "接口控制权", "API计费结构", "生态二次开发", "利润留存", "模型蒸馏链",
+        "开源底座与应用估值倒挂",
+        "平台分发权",
+        "开发者默认路径",
+        "闭源高端产品线",
+        "低价模型冲击",
+        "接口控制权",
+        "API计费结构",
+        "生态二次开发",
+        "利润留存",
+        "模型蒸馏链",
     ],
     "其他": [
-        "基础设施回报率", "技术扩散路径", "产业协同成本", "资源组织能力", "行业分工重排",
-        "标准制定权", "项目制交付",
+        "基础设施回报率",
+        "技术扩散路径",
+        "产业协同成本",
+        "资源组织能力",
+        "行业分工重排",
+        "标准制定权",
+        "项目制交付",
     ],
 }
 
@@ -66,6 +113,7 @@ EVIDENCE_STYLES = ["数据对比", "案例拆解", "链条分析", "成本测算
 BANNED_TITLE_PHRASES = cfg.TITLE_BLACKLIST_PREFIXES + cfg.TITLE_BLACKLIST_PHRASES
 BANNED_ANGLE_PHRASES = cfg.ANGLE_BLACKLIST_PHRASES
 GENERIC_MUST_INCLUDE = cfg.GENERIC_MUST_INCLUDE
+
 VALID_THEMES = [
     "AI芯片/算力/数据中心",
     "Agent/自动化/企业入口",
@@ -119,8 +167,7 @@ def _feishu_textify(value: Any) -> str:
 
 
 def _normalize_theme_value(value: Any, title: str = "", content: str = "") -> str:
-    s = _feishu_textify(value)
-    s = s.strip()
+    s = _feishu_textify(value).strip()
     if s in VALID_THEMES:
         return s
     for theme in VALID_THEMES:
@@ -137,14 +184,18 @@ def _normalize_text_field(value: Any) -> str:
 def clean_dataframe(df):
     df = _ORIG_CLEAN_DF(df)
     text_cols = [
-        base.FIELDS["title"], base.FIELDS["content"], base.FIELDS["draft_title"],
-        base.FIELDS["core_angle"], base.FIELDS["review_feedback"],
-        base.FIELDS["good_points"], base.FIELDS["revision_advice"], base.FIELDS["theme_sub"],
+        base.FIELDS["title"],
+        base.FIELDS["content"],
+        base.FIELDS["draft_title"],
+        base.FIELDS["core_angle"],
+        base.FIELDS["review_feedback"],
+        base.FIELDS["good_points"],
+        base.FIELDS["revision_advice"],
+        base.FIELDS["theme_sub"],
     ]
     for col in text_cols:
         if col in df.columns:
             df[col] = df[col].apply(_normalize_text_field)
-
     if base.FIELDS["theme_main"] in df.columns:
         df[base.FIELDS["theme_main"]] = df.apply(
             lambda r: _normalize_theme_value(
@@ -178,7 +229,9 @@ base.analyze_topic_system = analyze_topic_system
 
 
 def _similar(a: str, b: str) -> float:
-    return difflib.SequenceMatcher(None, base.normalize_text_for_compare(a), base.normalize_text_for_compare(b)).ratio()
+    return difflib.SequenceMatcher(
+        None, base.normalize_text_for_compare(a), base.normalize_text_for_compare(b)
+    ).ratio()
 
 
 def _pick_theme_order(analysis: dict) -> List[str]:
@@ -240,11 +293,19 @@ def make_weekly_topic_plan(analysis: dict) -> list[dict]:
             "article_structure": structure["name"],
             "structure_hint": structure["hint"],
             "evidence_style": evidence_style,
+            "slot_idx": idx,
         })
     return cards
 
 
-def build_plan_prompt(topic_item: dict, analysis: dict, used_titles: list[str], used_angles: list[str], used_objects: list[str], used_questions: list[str]) -> str:
+def build_plan_prompt(
+    topic_item: dict,
+    analysis: dict,
+    used_titles: list[str],
+    used_angles: list[str],
+    used_objects: list[str],
+    used_questions: list[str],
+) -> str:
     refs = analysis.get("reference_samples", [])[:3]
     history_titles = analysis.get("top_titles", [])[:18] + used_titles
     return f"""
@@ -342,14 +403,14 @@ def _repair_card(card: dict, topic_item: dict) -> dict:
             cleaned.append(x)
     repaired["must_include"] = cleaned[:3]
 
+    slot_idx = int(topic_item.get("slot_idx", 0))
+    slot = _pick_question_slot(slot_idx)
     title = str(repaired.get("draft_title", "")).strip()
     if not title or any(p in title for p in BANNED_TITLE_PHRASES) or not any(k in title for k in cfg.CONCRETE_ANCHOR_WORDS):
-        slot = _pick_question_slot(0)
         repaired["draft_title"] = f"{research_object}要真正跑起来，最后卡的往往不是技术，而是{slot}"
 
     angle = str(repaired.get("core_angle", "")).strip()
     if not _looks_like_angle(angle) or any(x in angle for x in BANNED_ANGLE_PHRASES):
-        slot = _pick_question_slot(0)
         repaired["core_angle"] = f"{research_object}要形成可复制的竞争力，关键不只在性能，而在{slot}能否被组织成稳定的交付能力。"
 
     repaired["theme_main"] = _normalize_theme_value(repaired.get("theme_main") or topic_item.get("theme_main", ""))
@@ -360,7 +421,15 @@ def _repair_card(card: dict, topic_item: dict) -> dict:
     return repaired
 
 
-def _validate_research_card(card: dict, used_titles: list[str], used_angles: list[str], used_objects: list[str], used_questions: list[str], existing_cards: list[dict], history_titles: list[str]) -> Tuple[bool, str]:
+def _validate_research_card(
+    card: dict,
+    used_titles: list[str],
+    used_angles: list[str],
+    used_objects: list[str],
+    used_questions: list[str],
+    existing_cards: list[dict],
+    history_titles: list[str],
+) -> Tuple[bool, str]:
     title = str(card.get("draft_title", "")).strip()
     angle = str(card.get("core_angle", "")).strip()
     research_object = str(card.get("research_object", "")).strip()
@@ -373,6 +442,7 @@ def _validate_research_card(card: dict, used_titles: list[str], used_angles: lis
     ok, reason = base.is_valid_title(title)
     if not ok:
         return False, reason
+
     if any(x in title for x in BANNED_TITLE_PHRASES):
         return False, "标题模板过旧"
     if title.count("：") >= 2 or title.count(":") >= 2:
@@ -383,11 +453,13 @@ def _validate_research_card(card: dict, used_titles: list[str], used_angles: lis
     ok, reason = _validate_text_not_generic(research_object, 4, "research_object")
     if not ok:
         return False, reason
+
     ok, reason = _validate_text_not_generic(research_question, 10, "research_question")
     if not ok:
         return False, reason
     if not _looks_like_question(research_question):
         return False, "research_question 不像研究问题"
+
     ok, reason = _validate_text_not_generic(opening_hook, 10, "opening_hook")
     if not ok:
         return False, reason
@@ -450,13 +522,17 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
         best_card = None
 
         for attempt in range(6):
-            user_prompt = build_plan_prompt(item, analysis, used_titles, used_angles, used_objects, used_questions)
+            user_prompt = build_plan_prompt(
+                item, analysis, used_titles, used_angles, used_objects, used_questions
+            )
             if last_reason:
                 user_prompt += f"\n\n上一版不合格，原因：{last_reason}。请明确换一个主研究内容。"
+
             plan = base.llm_json(system_prompt, user_prompt, max_tokens=1400)
             if not isinstance(plan, dict):
                 last_reason = f"返回异常类型: {type(plan)}"
                 continue
+
             raw_card = {
                 "planned_publish_date": planned_dates[i],
                 "theme_main": str(plan.get("theme_main") or item["theme_main"]).strip(),
@@ -473,11 +549,15 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
             }
             card = _repair_card(raw_card, item)
             best_card = card
-            ok, reason = _validate_research_card(card, used_titles, used_angles, used_objects, used_questions, cards, history_titles)
+
+            ok, reason = _validate_research_card(
+                card, used_titles, used_angles, used_objects, used_questions, cards, history_titles,
+            )
             if not ok:
                 last_reason = reason
                 base.log(f"第{i+1}条选题第{attempt+1}次重试：{reason}")
                 continue
+
             cards.append(card)
             used_titles.append(card["draft_title"])
             used_angles.append(card["core_angle"])
@@ -500,7 +580,7 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
                     "article_structure": item.get("article_structure", ""),
                     "evidence_style": item.get("evidence_style", ""),
                 }, item)
-            # 最后兜底：只要和本轮已有内容不冲突，就收下，避免整个 workflow 失败
+
             fallback = best_card
             suffix = 1
             while any(_similar(fallback["draft_title"], x) >= 0.80 for x in used_titles + history_titles):
@@ -509,6 +589,7 @@ def generate_weekly_plan_cards(analysis: dict) -> list[dict]:
             while any(_similar(fallback["research_question"], x) >= 0.76 for x in used_questions):
                 suffix += 1
                 fallback["research_question"] = f"为什么{fallback['research_object']}走到规模化阶段，最后会被第{suffix}层执行链拖慢"
+
             cards.append(fallback)
             used_titles.append(fallback["draft_title"])
             used_angles.append(fallback["core_angle"])
@@ -526,15 +607,6 @@ def write_plan_cards_to_bitable(cards: list[dict]):
     batch_week = base.get_week_label()
     records = []
     for card in cards:
-        research_meta = {
-            "research_object": card.get("research_object", ""),
-            "research_question": card.get("research_question", ""),
-            "must_include": card.get("must_include", []),
-            "opening_hook": card.get("opening_hook", ""),
-            "title_style": card.get("title_style", ""),
-            "article_structure": card.get("article_structure", ""),
-            "evidence_style": card.get("evidence_style", ""),
-        }
         fields = {
             base.FIELDS["title"]: "",
             base.FIELDS["content"]: "",
@@ -542,9 +614,6 @@ def write_plan_cards_to_bitable(cards: list[dict]):
             base.FIELDS["theme_sub"]: card["theme_sub"],
             base.FIELDS["draft_title"]: card["draft_title"],
             base.FIELDS["core_angle"]: card["core_angle"],
-            base.FIELDS["review_feedback"]: json.dumps(research_meta, ensure_ascii=False),
-            base.FIELDS["good_points"]: "；".join(card.get("must_include", [])[:3]),
-            base.FIELDS["revision_advice"]: card.get("opening_hook", ""),
             base.FIELDS["is_generated"]: False,
             base.FIELDS["batch_week"]: batch_week,
             base.FIELDS["plan_batch_week"]: batch_week,
@@ -568,25 +637,22 @@ def push_plan_summary_to_feishu(cards: list[dict]):
     lines = ["【下周头条选题计划 v4.1】", ""]
     for i, card in enumerate(cards, 1):
         lines.append(f"{i}. {card['planned_publish_date']}｜{card['draft_title']}")
-        lines.append(f"   主题：{card['theme_main']} / {card['theme_sub']}")
-        lines.append(f"   对象：{card['research_object']}")
-        lines.append(f"   问题：{card['research_question']}")
-        lines.append(f"   结构：{card['article_structure']}")
-        lines.append(f"   核心：{card['core_angle']}")
+        lines.append(f" 主题：{card['theme_main']} / {card['theme_sub']}")
+        lines.append(f" 对象：{card['research_object']}")
+        lines.append(f" 问题：{card['research_question']}")
+        lines.append(f" 结构：{card['article_structure']}")
+        lines.append(f" 核心：{card['core_angle']}")
     base.push_to_feishu("\n".join(lines))
+
 
 def filter_existing_plans(cards: list[dict], history_df: pd.DataFrame) -> list[dict]:
     history_df = history_df.copy()
-
-    # 只保留“已发布”的日期，避免重复占位
     published_dates = set(
         history_df.loc[
             history_df[base.FIELDS["is_published"]] == True,
             base.FIELDS["planned_publish_date"]
         ].astype(str).str.strip().tolist()
     )
-
-    # 未发布的旧计划，允许重做
     new_cards = []
     for card in cards:
         date_str = str(card["planned_publish_date"]).strip()
@@ -594,8 +660,8 @@ def filter_existing_plans(cards: list[dict], history_df: pd.DataFrame) -> list[d
             base.log(f"跳过已发布日期：{date_str}")
             continue
         new_cards.append(card)
-
     return new_cards
+
 
 def run_weekly_planner() -> list[dict]:
     df = base.load_bitable_records()
@@ -604,7 +670,7 @@ def run_weekly_planner() -> list[dict]:
     analysis = analyze_topic_system(df)
     base.log(f"高表现主题：{analysis['top_themes']}")
     cards = generate_weekly_plan_cards(analysis)
-    cards = base.filter_existing_plans(cards, df)
+    cards = filter_existing_plans(cards, df)
     write_plan_cards_to_bitable(cards)
     push_plan_summary_to_feishu(cards)
     return cards
