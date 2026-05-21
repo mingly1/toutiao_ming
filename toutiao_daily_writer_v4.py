@@ -2,9 +2,8 @@ import ast
 import json
 from typing import Any
 
-import toutiao_daily_writer_v4 as prev
 import toutiao_daily_writer as base
-
+import toutiao_research_config as cfg
 # 修复日更读取时的飞书富文本脏值问题，并继承 v4 的研究型写作校验。
 
 _ORIG_CLEAN_DF = base.clean_dataframe
@@ -83,12 +82,50 @@ def analyze_topic_system(df):
     analysis["top_themes"] = cleaned[:5]
     return analysis
 
+if __name__ == "__main__":
+    result = base.run_daily_generation()
+    print(json.dumps(result, ensure_ascii=False, indent=2) if result else "null")
 
+# 这里写你自己的 build_note_prompt / validate_one_note / generate_one_note ...
+
+def run_daily_generation():
+    df = base.load_bitable_records()
+    df = base.clean_dataframe(df)
+    scored_df = base.build_score(df.copy())
+    analysis = base.analyze_topic_system(scored_df)
+
+    target = base.find_today_plan(df)
+    if target is None:
+        base.log("今天没有待生成选题")
+        return None
+
+    topic_item = {
+        "record_id": target["_record_id"],
+        "planned_publish_date": str(target[base.FIELDS["planned_publish_date"]]).strip(),
+        "theme_main": str(target[base.FIELDS["theme_main"]]).strip(),
+        "theme_sub": str(target[base.FIELDS["theme_sub"]]).strip(),
+        "draft_title": str(target[base.FIELDS["draft_title"]]).strip(),
+        "core_angle": str(target[base.FIELDS["core_angle"]]).strip(),
+    }
+
+    note = generate_one_note(topic_item, analysis)
+    note = validate_one_note(note, df, topic_item["record_id"])
+
+    if note["validation_status"] != "通过":
+        reason = f"{note['validation_status']} | {note.get('duplicate_with', '')}"
+        base.mark_generation_failed(topic_item["record_id"], reason)
+        raise RuntimeError(f"校验未通过：{reason}")
+
+    base.write_generated_note(topic_item["record_id"], note)
+    base.push_note_summary_to_feishu(note)
+    return note
+
+
+# 覆盖 base
 base.clean_dataframe = clean_dataframe
 base.analyze_topic_system = analyze_topic_system
-prev.base.clean_dataframe = clean_dataframe
-prev.base.analyze_topic_system = analyze_topic_system
+base.run_daily_generation = run_daily_generation
 
 if __name__ == "__main__":
-    result = prev.run_daily_generation()
+    result = run_daily_generation()
     print(json.dumps(result, ensure_ascii=False, indent=2) if result else "null")
