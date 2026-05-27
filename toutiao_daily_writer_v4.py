@@ -221,12 +221,24 @@ def _split_paragraphs(content: str):
 
 
 def validate_one_note(note: dict, history_df, record_id: str) -> dict:
-    note = base.validate_one_note(note, history_df, record_id)
-    if note.get("validation_status") != "通过":
-        return note
+    note = dict(note)
 
     title = str(note.get("title", "")).strip()
     content = str(note.get("content", "")).strip()
+
+    if not title or len(title) < 8:
+        note["validation_status"] = "标题过短"
+        note["duplicate_with"] = ""
+        return note
+
+    if not content or len(content) < 500:
+        note["validation_status"] = "正文过短"
+        note["duplicate_with"] = ""
+        return note
+
+    note["validation_status"] = "通过"
+    note["duplicate_with"] = ""
+
     paragraphs = _split_paragraphs(content)
 
     if any(title.startswith(x) for x in OVERUSED_TITLE_PREFIXES):
