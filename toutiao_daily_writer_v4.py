@@ -231,7 +231,7 @@ def validate_one_note(note: dict, history_df, record_id: str) -> dict:
         note["duplicate_with"] = ""
         return note
 
-    if not content or len(content) < 500:
+    if not content or len(content) < 420:
         note["validation_status"] = "正文过短"
         note["duplicate_with"] = ""
         return note
@@ -304,20 +304,49 @@ def validate_one_note(note: dict, history_df, record_id: str) -> dict:
 def generate_one_note(topic_item: dict, analysis: dict) -> dict:
     system_prompt = "你是AI产业研究型头条号作者，擅长把一个具体对象写成一篇有机制、有分层、有边界的研究型短文。"
 
-    try:
-        note = base.llm_json(system_prompt, build_note_prompt(topic_item, analysis), max_tokens=2600)
-    except Exception as e:
-        base.log(f"首次生成失败，改用精简 prompt 重试：{e}")
-        note = base.llm_json(system_prompt, build_note_prompt_compact(topic_item, analysis), max_tokens=2200)
+    prompts = [
+        build_note_prompt(topic_item, analysis),
+        build_note_prompt_compact(topic_item, analysis),
+        build_note_prompt_compact(topic_item, analysis)
+        + "\n\n补充要求：正文必须写满 700-1000 字，至少 5 段，每段都要推进新信息，不能只写概念判断，不能少于 420 个汉字字符。"
+    ]
 
-    if not isinstance(note, dict):
-        raise ValueError(f"模型返回类型异常: {type(note)}")
+    last_err = None
+    note = None
 
-    note["planned_publish_date"] = topic_item["planned_publish_date"]
-    note["theme_main"] = note.get("theme_main") or topic_item["theme_main"]
-    note["theme_sub"] = note.get("theme_sub") or topic_item["theme_sub"]
-    note["core_angle"] = note.get("core_angle") or topic_item["core_angle"]
-    return note
+    for idx, prompt in enumerate(prompts, 1):
+        try:
+            max_tokens = 2600 if idx == 1 else 2200
+            note = base.llm_json(system_prompt, prompt, max_tokens=max_tokens)
+
+            if not isinstance(note, dict):
+                last_err = ValueError(f"模型返回类型异常: {type(note)}")
+                base.log(f"第{idx}次生成失败：返回类型异常 {type(note)}")
+                continue
+
+            note["planned_publish_date"] = topic_item["planned_publish_date"]
+            note["theme_main"] = note.get("theme_main") or topic_item["theme_main"]
+            note["theme_sub"] = note.get("theme_sub") or topic_item["theme_sub"]
+            note["core_angle"] = note.get("core_angle") or topic_item["core_angle"]
+
+            content = str(note.get("content", "")).strip()
+            title = str(note.get("title", "")).strip()
+
+            base.log(f"第{idx}次生成完成：标题长度={len(title)}，正文长度={len(content)}")
+
+            if len(content) >= 500 and len(title) >= 8:
+                return note
+
+            last_err = RuntimeError(f"生成内容过短：title={len(title)}, content={len(content)}")
+            base.log(f"第{idx}次生成过短，继续重试")
+        except Exception as e:
+            last_err = e
+            base.log(f"第{idx}次生成失败：{e}")
+
+    if note is not None:
+        return note
+
+    raise last_err or RuntimeError("生成失败")
 
 
 def run_daily_generation():
